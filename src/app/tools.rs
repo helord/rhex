@@ -1,0 +1,1455 @@
+//! 2단계 기능의 화면: 찾기·바꾸기, 데이터 변환기, 체크섬, 통계, 파일 비교, 결과 패널, 백그라운드 작업.
+
+use super::App;
+use crate::checksum::{Algo, CrcParams, CustomSum, Hasher};
+use crate::document::Document;
+use crate::hexview;
+use crate::inspector::{self, Opts, Ty};
+use crate::search::{self, FloatType, IntWidth, Kind, Params, Pattern, SearchJob, TextEnc};
+use egui::{Button, Color32, Key, RichText, Ui};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Direction {
+    #[default]
+    Forward,
+    Backward,
+    All,
+}
+
+#[derive(Default)]
+pub struct SearchUi {
+    pub open: bool,
+    pub replace: bool,
+    pub focus: bool,
+    pub params: Params,
+    pub text: String,
+    pub repl: String,
+    pub dir: Direction,
+    pub prompt: bool,
+    pub error: Option<String>,
+    /// F3용 마지막 검색 (패턴, 매개변수 사본)
+    pub last: Option<(Vec<Pattern>, String, Params)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResultsTab {
+    #[default]
+    Checksums,
+    Search,
+}
+
+pub struct ChecksumUi {
+    pub open: bool,
+    pub selected: [bool; 17],
+    pub custom_sum: CustomSum,
+    pub custom_crc: CrcParams,
+    pub crc_text: [String; 3],
+    pub selection_only: bool,
+    pub compare: bool,
+    pub expected: String,
+    pub error: Option<String>,
+}
+
+impl Default for ChecksumUi {
+    fn default() -> Self {
+        let mut selected = [false; 17];
+        selected[7] = true; // CRC-32
+        selected[16] = true; // MD5
+        let c = CrcParams::CRC32;
+        Self {
+            open: false,
+            selected,
+            custom_sum: CustomSum::default(),
+            custom_crc: c,
+            crc_text: [format!("{:X}", c.poly), format!("{:X}", c.init), format!("{:X}", c.xor_out)],
+            selection_only: false,
+            compare: false,
+            expected: String::new(),
+            error: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct StatsUi {
+    pub open: bool,
+    pub counts: Option<Box<[u64; 256]>>,
+    pub total: u64,
+    pub range: (u64, u64),
+    pub hide_max: bool,
+    pub title: String,
+}
+
+#[derive(Default)]
+pub struct CompareUi {
+    pub open: bool,
+    pub a: usize,
+    pub b: usize,
+    pub vertical: bool,
+    /// 비교 중인 두 문서
+    pub active: Option<(usize, usize)>,
+    /// 비교 화면에서 키보드를 받는 쪽 (0 = a, 1 = b)
+    pub focus: usize,
+}
+
+pub struct ReplacePrompt {
+    pub doc: usize,
+    pub matches: Vec<(u64, usize)>,
+    pub idx: usize,
+    pub accepted: Vec<(u64, u64)>,
+    pub repl: (String, Params),
+}
+
+pub enum Job {
+    Find { doc: usize, job: SearchJob, then_replace: Option<String> },
+    FindAll { doc: usize, job: SearchJob, replace: Option<(String, Params)>, prompt: bool },
+    Checksum { doc: usize, hashers: Vec<Hasher>, pos: u64, start: u64, end: u64, expected: Option<String> },
+    Stats { doc: usize, counts: Box<[u64; 256]>, pos: u64, start: u64, end: u64 },
+    Compare { a: usize, b: usize, pos: u64, start: u64, forward: bool },
+    Export(Box<super::fileio::ExportJob>),
+    FileOp(Box<crate::fileops::FileOp>),
+    Clone(Box<crate::disk::CloneJob>),
+}
+
+pub struct Tools {
+    pub search: SearchUi,
+    pub job: Option<Job>,
+    pub results: Vec<(u64, usize)>,
+    pub results_doc: Option<usize>,
+    pub show_inspector: bool,
+    pub show_results: bool,
+    pub results_tab: ResultsTab,
+    pub insp: Opts,
+    pub insp_sel: Option<Ty>,
+    pub insp_edit: Option<(Ty, String)>,
+    pub insp_error: Option<String>,
+    pub checksum: ChecksumUi,
+    pub checksum_results: Vec<(String, String, Option<bool>)>,
+    pub last_checksum: Option<(Vec<Algo>, bool, Option<String>)>,
+    pub stats: StatsUi,
+    pub compare: CompareUi,
+    pub prompt: Option<ReplacePrompt>,
+    pub io: super::fileio::FileIoUi,
+    pub dev: super::devices::DevicesUi,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            search: SearchUi::default(),
+            job: None,
+            results: Vec::new(),
+            results_doc: None,
+            show_inspector: true,
+            show_results: false,
+            results_tab: ResultsTab::Checksums,
+            insp: Opts { big_endian: false, ints_hex: false },
+            insp_sel: None,
+            insp_edit: None,
+            insp_error: None,
+            checksum: ChecksumUi::default(),
+            checksum_results: Vec::new(),
+            last_checksum: None,
+            stats: StatsUi::default(),
+            compare: CompareUi::default(),
+            prompt: None,
+            io: Default::default(),
+            dev: Default::default(),
+        }
+    }
+}
+
+impl Tools {
+    pub fn any_dialog_open(&self) -> bool {
+        self.search.open || self.checksum.open || self.compare.open || self.prompt.is_some() || self.insp_edit.is_some() || self.io.split.open || self.io.concat.open || self.io.shred.open || self.io.export_settings || self.dev.any_open()
+    }
+
+    /// 문서가 닫힐 때 그 문서를 가리키는 상태를 정리한다.
+    pub fn on_doc_closed(&mut self, idx: usize) {
+        self.job = None;
+        self.prompt = None;
+        self.compare.active = None;
+        match self.results_doc {
+            Some(d) if d == idx => {
+                self.results.clear();
+                self.results_doc = None;
+            }
+            Some(d) if d > idx => self.results_doc = Some(d - 1),
+            _ => {}
+        }
+    }
+}
+
+const BUDGET: Duration = Duration::from_millis(12);
+
+impl App {
+    // ── 단축키 ──────────────────────────────────────────
+
+    pub(super) fn tools_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{KeyboardShortcut, Modifiers};
+        let sc = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+        if self.docs.is_empty() {
+            return;
+        }
+        if sc(Modifiers::COMMAND, Key::F) {
+            self.open_search(false);
+        }
+        if sc(Modifiers::COMMAND, Key::R) {
+            self.open_search(true);
+        }
+        if sc(Modifiers::SHIFT, Key::F3) {
+            self.find_again(false);
+        } else if sc(Modifiers::NONE, Key::F3) {
+            self.find_again(true);
+        }
+        if sc(Modifiers::COMMAND, Key::P) {
+            self.print_doc();
+        }
+        if sc(Modifiers::COMMAND, Key::K) {
+            self.open_compare();
+        }
+        if sc(Modifiers::SHIFT, Key::F6) {
+            self.compare_step(false);
+        } else if sc(Modifiers::NONE, Key::F6) {
+            self.compare_step(true);
+        }
+    }
+
+    // ── 찾기 ──────────────────────────────────────────
+
+    pub(super) fn open_search(&mut self, replace: bool) {
+        let s = &mut self.tools.search;
+        s.open = true;
+        s.replace = replace;
+        s.focus = true;
+        s.error = None;
+        // 선택 영역이 짧으면 검색어로 채운다
+        if let Some(d) = self.docs.get_mut(self.active) {
+            if let Some((a, b)) = d.selection() {
+                if b - a <= 64 {
+                    if let Ok(bytes) = d.read_range(a, b) {
+                        s.text = match s.params.kind {
+                            Kind::Hex => bytes.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" "),
+                            Kind::Text => bytes.iter().map(|&x| self.table.display(x)).collect(),
+                            _ => s.text.clone(),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_patterns(&self) -> Result<Vec<Pattern>, String> {
+        search::build_patterns(&self.tools.search.text, &self.tools.search.params, &self.table, self.table_enc)
+    }
+
+    /// 검색 시작 위치: 앞으로 = 선택 시작 + 1(선택이 있을 때), 뒤로 = 선택 시작 또는 캐럿.
+    fn search_start(d: &Document, forward: bool) -> u64 {
+        match (d.selection(), forward) {
+            (Some((s, _)), true) => s + 1,
+            (Some((s, _)), false) => s,
+            (None, _) => d.caret,
+        }
+    }
+
+    pub(super) fn start_find(&mut self, forward: bool, from_start: bool, then_replace: Option<String>) {
+        let pats = match self.build_patterns() {
+            Ok(p) => p,
+            Err(e) => {
+                self.tools.search.error = Some(e);
+                return;
+            }
+        };
+        let Some(d) = self.docs.get(self.active) else { return };
+        let start = if from_start { 0 } else { Self::search_start(d, forward) };
+        let s = &mut self.tools.search;
+        s.last = Some((pats.clone(), s.text.clone(), s.params.clone()));
+        self.tools.job = Some(Job::Find { doc: self.active, job: SearchJob::new(pats, start, forward, false), then_replace });
+    }
+
+    pub(super) fn find_again(&mut self, forward: bool) {
+        match self.tools.search.last.clone() {
+            Some((pats, _, _)) => {
+                let Some(d) = self.docs.get(self.active) else { return };
+                let start = Self::search_start(d, forward);
+                self.tools.job = Some(Job::Find { doc: self.active, job: SearchJob::new(pats, start, forward, false), then_replace: None });
+            }
+            None => self.open_search(false),
+        }
+    }
+
+    fn start_find_all(&mut self, replace: Option<(String, Params)>, prompt: bool) {
+        let pats = match self.build_patterns() {
+            Ok(p) => p,
+            Err(e) => {
+                self.tools.search.error = Some(e);
+                return;
+            }
+        };
+        let Some(d) = self.docs.get(self.active) else { return };
+        let start = match self.tools.search.dir {
+            Direction::All => 0,
+            Direction::Forward => d.selection().map(|s| s.0).unwrap_or(d.caret),
+            Direction::Backward => 0,
+        };
+        let s = &mut self.tools.search;
+        s.last = Some((pats.clone(), s.text.clone(), s.params.clone()));
+        self.tools.job = Some(Job::FindAll { doc: self.active, job: SearchJob::new(pats, start, true, true), replace, prompt });
+    }
+
+    /// 현재 선택 영역이 검색어와 일치하면 바꾸고 다음을 찾는다.
+    fn replace_current(&mut self) {
+        let pats = match self.build_patterns() {
+            Ok(p) => p,
+            Err(e) => {
+                self.tools.search.error = Some(e);
+                return;
+            }
+        };
+        let (repl, params) = (self.tools.search.repl.clone(), self.tools.search.params.clone());
+        let (table, enc) = (&self.table, self.table_enc);
+        if let Some(d) = self.docs.get_mut(self.active) {
+            if let Some((s, e)) = d.selection() {
+                let len = (e - s) as usize;
+                if let Ok(bytes) = d.read_range(s, e) {
+                    let mut job = SearchJob::new(pats.clone(), 0, true, false);
+                    let mut tmp = crate::buffer::PieceTable::new(Box::new(MemSource(bytes)));
+                    job.step(&mut tmp, u64::MAX);
+                    if job.found == Some((0, len)) {
+                        match search::build_replacement(&repl, &params, table, enc, len) {
+                            Ok(data) => {
+                                if !d.can_edit() {
+                                    return;
+                                }
+                                d.buf.replace(s, e - s, &data, d.caret, s + data.len() as u64);
+                                d.set_caret(s + data.len() as u64, false);
+                            }
+                            Err(err) => {
+                                self.tools.search.error = Some(err);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let forward = self.tools.search.dir != Direction::Backward;
+        self.start_find(forward, false, None);
+    }
+
+    // ── 체크섬·통계·비교 시작 ─────────────────────────────
+
+    fn start_checksum(&mut self, algos: Vec<Algo>, selection_only: bool, expected: Option<String>) {
+        let Some(d) = self.docs.get(self.active) else { return };
+        let (start, end) = if selection_only { d.selection().unwrap_or((0, 0)) } else { (0, d.len()) };
+        if algos.is_empty() {
+            return;
+        }
+        self.tools.last_checksum = Some((algos.clone(), selection_only, expected.clone()));
+        self.tools.job = Some(Job::Checksum {
+            doc: self.active,
+            hashers: algos.into_iter().map(Hasher::new).collect(),
+            pos: start,
+            start,
+            end,
+            expected: expected.map(|e| e.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_uppercase()),
+        });
+    }
+
+    pub(super) fn start_stats(&mut self) {
+        let Some(d) = self.docs.get(self.active) else { return };
+        let (start, end) = d.selection().unwrap_or((0, d.len()));
+        self.tools.stats.open = true;
+        self.tools.stats.counts = None;
+        self.tools.stats.range = (start, end);
+        self.tools.stats.title = d.title.clone();
+        self.tools.job = Some(Job::Stats { doc: self.active, counts: Box::new([0; 256]), pos: start, start, end });
+    }
+
+    pub(super) fn open_compare(&mut self) {
+        let c = &mut self.tools.compare;
+        c.open = true;
+        c.a = self.active.min(self.docs.len().saturating_sub(1));
+        c.b = if self.docs.len() > 1 { (self.active + 1) % self.docs.len() } else { c.a };
+    }
+
+    pub(super) fn compare_step(&mut self, forward: bool) {
+        let Some((a, b)) = self.tools.compare.active else {
+            self.open_compare();
+            return;
+        };
+        if a >= self.docs.len() || b >= self.docs.len() {
+            self.tools.compare.active = None;
+            return;
+        }
+        let da = &self.docs[a];
+        // 현재 차이 영역 다음부터 / 앞에서
+        let start = if forward { da.selection().map(|s| s.1).unwrap_or(da.caret) } else { da.selection().map(|s| s.0).unwrap_or(da.caret) };
+        self.tools.job = Some(Job::Compare { a, b, pos: start, start, forward });
+    }
+
+    // ── 작업 진행 ──────────────────────────────────────
+
+    pub(super) fn run_job(&mut self, ctx: &egui::Context) {
+        let Some(mut job) = self.tools.job.take() else { return };
+        let t0 = Instant::now();
+        let mut finished = false;
+        while !finished && t0.elapsed() < BUDGET {
+            finished = match &mut job {
+                Job::Find { doc, job, .. } | Job::FindAll { doc, job, .. } => match self.docs.get_mut(*doc) {
+                    Some(d) => {
+                        job.step(&mut d.buf, 8 << 20);
+                        job.done
+                    }
+                    None => true,
+                },
+                Job::Checksum { doc, hashers, pos, end, .. } => match self.docs.get_mut(*doc) {
+                    Some(d) => {
+                        let n = (4u64 << 20).min(*end - *pos);
+                        if n == 0 {
+                            true
+                        } else {
+                            match d.buf.read_vec(*pos, n) {
+                                Ok(data) if !data.is_empty() => {
+                                    for h in hashers.iter_mut() {
+                                        h.update(&data);
+                                    }
+                                    *pos += data.len() as u64;
+                                    *pos >= *end
+                                }
+                                _ => true,
+                            }
+                        }
+                    }
+                    None => true,
+                },
+                Job::Stats { doc, counts, pos, end, .. } => match self.docs.get_mut(*doc) {
+                    Some(d) => {
+                        let n = (8u64 << 20).min(*end - *pos);
+                        if n == 0 {
+                            true
+                        } else {
+                            match d.buf.read_vec(*pos, n) {
+                                Ok(data) if !data.is_empty() => {
+                                    for &b in &data {
+                                        counts[b as usize] += 1;
+                                    }
+                                    *pos += data.len() as u64;
+                                    *pos >= *end
+                                }
+                                _ => true,
+                            }
+                        }
+                    }
+                    None => true,
+                },
+                Job::Compare { a, b, pos, forward, .. } => self.compare_chunk(*a, *b, pos, *forward),
+                Job::Export(j) => self.step_export(j),
+                Job::Clone(j) => match j.step(16 << 20) {
+                    Ok(true) => {
+                        self.message = Some(format!("디스크 복제를 마쳤습니다: {}", j.dst_name));
+                        true
+                    }
+                    Ok(false) => false,
+                    Err(e) => {
+                        self.message = Some(format!("디스크 복제 실패: {e}"));
+                        true
+                    }
+                },
+                Job::FileOp(op) => match op.step(8 << 20) {
+                    Ok(Some(msg)) => {
+                        self.finish_fileop(op, msg);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(e) => {
+                        self.message = Some(format!("{} 실패: {e}", op.label()));
+                        true
+                    }
+                },
+            };
+        }
+        if finished {
+            self.finish_job(job);
+        } else {
+            self.tools.job = Some(job);
+            ctx.request_repaint();
+        }
+    }
+
+    /// 두 문서를 한 덩어리 비교한다. 차이를 찾았거나 끝나면 true.
+    fn compare_chunk(&mut self, a: usize, b: usize, pos: &mut u64, forward: bool) -> bool {
+        const CH: u64 = 1 << 20;
+        if a >= self.docs.len() || b >= self.docs.len() {
+            return true;
+        }
+        let (la, lb) = (self.docs[a].len(), self.docs[b].len());
+        let maxlen = la.max(lb);
+        let minlen = la.min(lb);
+        if forward {
+            if *pos >= maxlen {
+                *pos = u64::MAX;
+                return true;
+            }
+            if *pos >= minlen {
+                // 한쪽이 끝남: 남은 부분 전체가 차이
+                self.select_diff(a, b, *pos, maxlen);
+                return true;
+            }
+            let n = CH.min(minlen - *pos);
+            let x = self.docs[a].buf.read_vec(*pos, n).unwrap_or_default();
+            let y = self.docs[b].buf.read_vec(*pos, n).unwrap_or_default();
+            if let Some(i) = x.iter().zip(&y).position(|(p, q)| p != q) {
+                let s = *pos + i as u64;
+                let mut e = s + 1;
+                // 차이 구간의 끝(최대 64KiB까지 이어서 확인)
+                let ext = (64u64 << 10).min(minlen - s);
+                let x2 = self.docs[a].buf.read_vec(s, ext).unwrap_or_default();
+                let y2 = self.docs[b].buf.read_vec(s, ext).unwrap_or_default();
+                if let Some(j) = x2.iter().zip(&y2).position(|(p, q)| p == q) {
+                    e = s + j as u64;
+                } else {
+                    e = e.max(s + ext);
+                }
+                self.select_diff(a, b, s, e.max(s + 1));
+                return true;
+            }
+            *pos += n;
+            false
+        } else {
+            if *pos == 0 {
+                *pos = u64::MAX;
+                return true;
+            }
+            if *pos > minlen {
+                self.select_diff(a, b, minlen, *pos);
+                return true;
+            }
+            let s0 = pos.saturating_sub(CH);
+            let x = self.docs[a].buf.read_vec(s0, *pos - s0).unwrap_or_default();
+            let y = self.docs[b].buf.read_vec(s0, *pos - s0).unwrap_or_default();
+            if let Some(i) = x.iter().zip(&y).rposition(|(p, q)| p != q) {
+                let e = s0 + i as u64 + 1;
+                let mut s = e - 1;
+                while s > 0 && s > e.saturating_sub(64 << 10) {
+                    let pa = self.docs[a].buf.read_vec(s - 1, 1).unwrap_or_default();
+                    let pb = self.docs[b].buf.read_vec(s - 1, 1).unwrap_or_default();
+                    if pa == pb {
+                        break;
+                    }
+                    s -= 1;
+                }
+                self.select_diff(a, b, s, e);
+                return true;
+            }
+            *pos = s0;
+            false
+        }
+    }
+
+    fn select_diff(&mut self, a: usize, b: usize, s: u64, e: u64) {
+        for i in [a, b] {
+            let d = &mut self.docs[i];
+            let len = d.len();
+            if s >= len {
+                d.set_caret(len, false);
+            } else {
+                d.select(s, e.min(len));
+            }
+        }
+        self.status = format!("차이: {:X} - {:X} ({} 바이트)", s, e - 1, e - s);
+    }
+
+    fn finish_job(&mut self, job: Job) {
+        match job {
+            Job::Find { doc, job, then_replace: _ } => match job.found {
+                Some((off, len)) => {
+                    if let Some(d) = self.docs.get_mut(doc) {
+                        d.select(off, off + len as u64);
+                    }
+                    self.tools.search.open = false;
+                }
+                None => {
+                    let msg = "검색 결과가 없습니다.".to_string();
+                    if self.tools.search.open {
+                        self.tools.search.error = Some(msg);
+                    } else {
+                        self.message = Some(msg);
+                    }
+                }
+            },
+            Job::FindAll { doc, job, replace, prompt } => {
+                let found = job.results;
+                match replace {
+                    None => {
+                        self.status = format!("{}개 찾음", found.len());
+                        self.tools.results = found;
+                        self.tools.results_doc = Some(doc);
+                        self.tools.show_results = true;
+                        self.tools.results_tab = ResultsTab::Search;
+                        self.tools.search.open = false;
+                    }
+                    Some(repl) => {
+                        if found.is_empty() {
+                            self.tools.search.error = Some("검색 결과가 없습니다.".into());
+                        } else if prompt {
+                            self.tools.prompt = Some(ReplacePrompt { doc, matches: found, idx: 0, accepted: Vec::new(), repl });
+                            self.tools.search.open = false;
+                        } else {
+                            let ranges: Vec<(u64, u64)> = found.iter().map(|&(o, l)| (o, l as u64)).collect();
+                            self.apply_replace_all(doc, &ranges, repl);
+                        }
+                    }
+                }
+            }
+            Job::Checksum { doc, hashers, expected, start, end, .. } => {
+                let _ = doc;
+                self.tools.checksum_results = hashers
+                    .into_iter()
+                    .map(|h| {
+                        let name = h.algo.name();
+                        let v = h.finish();
+                        let m = expected.as_ref().filter(|e| !e.is_empty()).map(|e| *e == v);
+                        (name, v, m)
+                    })
+                    .collect();
+                self.status = format!("체크섬 계산 완료 ({} 바이트)", end - start);
+                self.tools.show_results = true;
+                self.tools.results_tab = ResultsTab::Checksums;
+            }
+            Job::Stats { counts, start, end, .. } => {
+                self.tools.stats.counts = Some(counts);
+                self.tools.stats.total = end - start;
+            }
+            Job::Export(_) | Job::FileOp(_) | Job::Clone(_) => {}
+            Job::Compare { pos, start, a, forward, .. } => {
+                if pos == u64::MAX {
+                    // 차이 없음: 캐럿을 마지막으로 비교한 위치로
+                    let _ = (start, a);
+                    self.message = Some(if forward { "더 이상 차이가 없습니다." } else { "앞쪽에 차이가 없습니다." }.into());
+                }
+            }
+        }
+    }
+
+    fn apply_replace_all(&mut self, doc: usize, ranges: &[(u64, u64)], repl: (String, Params)) {
+        let (text, params) = repl;
+        // 길이별 바꿀 데이터를 미리 검증
+        let mut lens: Vec<u64> = ranges.iter().map(|r| r.1).collect();
+        lens.sort_unstable();
+        lens.dedup();
+        for &l in &lens {
+            if let Err(e) = search::build_replacement(&text, &params, &self.table, self.table_enc, l as usize) {
+                self.tools.search.error = Some(e);
+                return;
+            }
+        }
+        let (table, enc) = (&self.table, self.table_enc);
+        if let Some(d) = self.docs.get_mut(doc) {
+            if !d.can_edit() {
+                return;
+            }
+            let caret = d.caret;
+            d.buf.replace_many(ranges, |l| search::build_replacement(&text, &params, table, enc, l as usize).unwrap_or_default(), caret, caret);
+            d.anchor = None;
+            d.caret = d.caret.min(d.len());
+            self.status = format!("{}개 바꿈", ranges.len());
+        }
+        self.tools.search.open = false;
+    }
+
+    // ── 패널 ──────────────────────────────────────────
+
+    pub(super) fn inspector_panel(&mut self, ui: &mut Ui) {
+        let Some(d) = self.docs.get_mut(self.active) else {
+            ui.label("열린 문서가 없습니다.");
+            return;
+        };
+        let t = &mut self.tools;
+        ui.horizontal(|ui| {
+            ui.label("바이트 순서:");
+            ui.radio_value(&mut t.insp.big_endian, false, "리틀 엔디언");
+            ui.radio_value(&mut t.insp.big_endian, true, "빅 엔디언");
+        });
+        ui.checkbox(&mut t.insp.ints_hex, "정수를 16진수로 표시");
+        // 배열 탐색 (선택한 형식 기준)
+        let mut nav: Option<u8> = None;
+        ui.horizontal(|ui| {
+            let en = t.insp_sel.is_some();
+            ui.label("배열:");
+            if ui.add_enabled(en, Button::new("⏮")).on_hover_text("첫 번째 원소").clicked() {
+                nav = Some(0);
+            }
+            if ui.add_enabled(en, Button::new("◀")).on_hover_text("이전 원소").clicked() {
+                nav = Some(1);
+            }
+            if ui.add_enabled(en, Button::new("▶")).on_hover_text("다음 원소").clicked() {
+                nav = Some(2);
+            }
+            if ui.add_enabled(en, Button::new("⏭")).on_hover_text("마지막 원소").clicked() {
+                nav = Some(3);
+            }
+            if let Some(ty) = t.insp_sel {
+                ui.label(RichText::new(ty.name()).weak());
+            }
+        });
+        ui.separator();
+
+        let caret = d.caret;
+        let bytes = d.read_range(caret, caret + 16).unwrap_or_default();
+        let len = d.len();
+        let mut write: Option<Vec<u8>> = None;
+        let mut goto: Option<u64> = None;
+
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::Grid::new("insp").num_columns(2).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+                for ty in Ty::ALL {
+                    let sel = t.insp_sel == Some(ty);
+                    let name_r = ui.selectable_label(sel, ty.name());
+                    if name_r.clicked() {
+                        t.insp_sel = Some(ty);
+                    }
+                    let val = inspector::decode(ty, &bytes, t.insp, &self.table, caret);
+                    let editing = matches!(&t.insp_edit, Some((e, _)) if *e == ty);
+                    if editing {
+                        let mut done = false;
+                        let mut cancel = false;
+                        if let Some((_, buf)) = &mut t.insp_edit {
+                            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY));
+                            if !r.has_focus() && !r.lost_focus() {
+                                r.request_focus();
+                            }
+                            if r.lost_focus() {
+                                if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    done = true;
+                                } else {
+                                    cancel = true;
+                                }
+                            }
+                        }
+                        if done {
+                            let text = t.insp_edit.as_ref().map(|e| e.1.clone()).unwrap_or_default();
+                            match inspector::encode(ty, &text, t.insp, &self.table) {
+                                Ok(b) => {
+                                    write = Some(b);
+                                    t.insp_error = None;
+                                }
+                                Err(e) => t.insp_error = Some(format!("{}: {e}", ty.name())),
+                            }
+                            t.insp_edit = None;
+                        } else if cancel {
+                            t.insp_edit = None;
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            let (text, color) = match &val {
+                                Ok(v) => (v.clone(), ui.visuals().text_color()),
+                                Err(e) => (format!("({e})"), ui.visuals().weak_text_color()),
+                            };
+                            let r = ui.add(egui::Label::new(RichText::new(text).color(color).monospace()).sense(egui::Sense::click()));
+                            if r.clicked() {
+                                t.insp_sel = Some(ty);
+                            }
+                            if r.double_clicked() && !ty.read_only() && d.can_edit() {
+                                t.insp_edit = Some((ty, val.clone().unwrap_or_default()));
+                            }
+                            r.on_hover_text(if ty.read_only() { "읽기 전용" } else { "두 번 클릭해서 편집" });
+                            // 정수 = 포인터로도 쓸 수 있다: 부호 없음은 절대, 부호 있음은 상대 오프셋
+                            if ty.is_int() {
+                                if let Ok(v) = &val {
+                                    let parsed = if t.insp.ints_hex {
+                                        let (neg, body) = v.strip_prefix('-').map(|r| (true, r)).unwrap_or((false, v));
+                                        i128::from_str_radix(body, 16).ok().map(|x| if neg { -x } else { x })
+                                    } else {
+                                        v.parse::<i128>().ok()
+                                    };
+                                    if let Some(x) = parsed {
+                                        let target = if ty.is_signed() { caret as i128 + x } else { x };
+                                        if target >= 0 && (target as u64) <= len {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui.small_button("이동").on_hover_text(format!("오프셋 {:X}(으)로 이동", target)).clicked() {
+                                                    goto = Some(target as u64);
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(e) = &t.insp_error {
+                ui.colored_label(Color32::RED, e);
+            }
+        });
+
+        if let Some(b) = write {
+            if d.can_edit() {
+                d.overwrite_range(caret, &b);
+            }
+        }
+        if let Some(g) = goto {
+            d.set_caret(g, false);
+        }
+        if let (Some(n), Some(ty)) = (nav, t.insp_sel) {
+            let w = ty.width();
+            match n {
+                0 => {
+                    if let Some(w) = w {
+                        d.set_caret(caret % w as u64, false)
+                    } else if ty == Ty::Utf8 {
+                        d.set_caret(0, false)
+                    }
+                }
+                1 => {
+                    if let Some(w) = w {
+                        if caret >= w as u64 {
+                            d.set_caret(caret - w as u64, false)
+                        }
+                    } else if ty == Ty::Utf8 && caret > 0 {
+                        // UTF-8은 자기 동기화: 연속 바이트(10xxxxxx)를 건너뛰며 뒤로
+                        let back = d.read_range(caret.saturating_sub(4), caret).unwrap_or_default();
+                        let mut k = back.len();
+                        while k > 0 {
+                            k -= 1;
+                            if back[k] & 0xC0 != 0x80 {
+                                break;
+                            }
+                        }
+                        d.set_caret(caret - (back.len() - k) as u64, false);
+                    }
+                }
+                2 => {
+                    if let Some(n) = inspector::length_at(ty, &bytes) {
+                        d.set_caret((caret + n as u64).min(len), false)
+                    }
+                }
+                _ => {
+                    if let Some(w) = w {
+                        let w = w as u64;
+                        if len >= w {
+                            let last = (len - w) - ((len - w) % w) + caret % w;
+                            let last = if last + w > len { last.saturating_sub(w) } else { last };
+                            d.set_caret(last, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn results_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tools.results_tab, ResultsTab::Checksums, "체크섬");
+            ui.selectable_value(&mut self.tools.results_tab, ResultsTab::Search, format!("검색 결과 ({})", self.tools.results.len()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("×").on_hover_text("닫기").clicked() {
+                    self.tools.show_results = false;
+                }
+            });
+        });
+        ui.separator();
+        match self.tools.results_tab {
+            ResultsTab::Checksums => {
+                let mut delete = None;
+                let mut copy_all = false;
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(self.tools.last_checksum.is_some(), Button::new("새로 고침")).clicked() {
+                        if let Some((a, s, e)) = self.tools.last_checksum.clone() {
+                            self.start_checksum(a, s, e);
+                        }
+                    }
+                    if ui.add_enabled(!self.tools.checksum_results.is_empty(), Button::new("자세히 복사")).clicked() {
+                        copy_all = true;
+                    }
+                });
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    egui::Grid::new("cs").num_columns(4).striped(true).show(ui, |ui| {
+                        ui.strong("알고리즘");
+                        ui.strong("체크섬");
+                        ui.strong("비교");
+                        ui.label("");
+                        ui.end_row();
+                        for (i, (name, v, m)) in self.tools.checksum_results.iter().enumerate() {
+                            ui.label(name);
+                            ui.label(RichText::new(v).monospace());
+                            match m {
+                                Some(true) => ui.colored_label(Color32::from_rgb(0, 150, 0), "일치"),
+                                Some(false) => ui.colored_label(Color32::RED, "불일치"),
+                                None => ui.label(""),
+                            };
+                            ui.horizontal(|ui| {
+                                if ui.small_button("복사").clicked() {
+                                    ui.ctx().copy_text(v.clone());
+                                }
+                                if ui.small_button("삭제").clicked() {
+                                    delete = Some(i);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+                if let Some(i) = delete {
+                    self.tools.checksum_results.remove(i);
+                }
+                if copy_all {
+                    let s: String = self.tools.checksum_results.iter().map(|(n, v, _)| format!("{n}: {v}\r\n")).collect();
+                    ui.ctx().copy_text(s);
+                }
+            }
+            ResultsTab::Search => {
+                let Some(doc) = self.tools.results_doc.filter(|&d| d < self.docs.len()) else {
+                    ui.label("검색 결과가 없습니다. 찾기 창에서 '모두 찾기'를 누르세요.");
+                    return;
+                };
+                let n = self.tools.results.len();
+                let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+                let mut clicked = None;
+                egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, n, |ui, range| {
+                    for i in range {
+                        let (off, l) = self.tools.results[i];
+                        let preview = self.docs[doc].read_range(off, off + (l as u64).min(16)).unwrap_or_default();
+                        let hex: String = preview.iter().map(|b| format!("{b:02X} ")).collect();
+                        let txt: String = preview.iter().map(|&b| self.table.display(b)).collect();
+                        let label = format!("{:016X}   {:<48} {}", off, hex, txt);
+                        if ui.selectable_label(false, RichText::new(label).monospace()).clicked() {
+                            clicked = Some((off, l));
+                        }
+                    }
+                });
+                if let Some((off, l)) = clicked {
+                    self.active = doc;
+                    self.docs[doc].select(off, off + l as u64);
+                }
+            }
+        }
+    }
+
+    /// 비교 중이면 두 문서를 나란히 그린다. 그렸으면 true.
+    pub(super) fn compare_view(&mut self, ui: &mut Ui, focused: bool) -> Option<Vec<hexview::ViewAction>> {
+        let (a, b) = self.tools.compare.active?;
+        if a >= self.docs.len() || b >= self.docs.len() || a == b {
+            self.tools.compare.active = None;
+            return None;
+        }
+        let full = ui.available_rect_before_wrap();
+        let vertical = self.tools.compare.vertical;
+        let (r1, r2) = if vertical {
+            let mid = full.center().y;
+            (egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, mid - 2.0)), egui::Rect::from_min_max(egui::pos2(full.min.x, mid + 2.0), full.max))
+        } else {
+            let mid = full.center().x;
+            (egui::Rect::from_min_max(full.min, egui::pos2(mid - 2.0, full.max.y)), egui::Rect::from_min_max(egui::pos2(mid + 2.0, full.min.y), full.max))
+        };
+        // 클릭한 쪽이 키보드를 받는다
+        if let Some(p) = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }) {
+            if r1.contains(p) {
+                self.tools.compare.focus = 0;
+            } else if r2.contains(p) {
+                self.tools.compare.focus = 1;
+            }
+        }
+        let fidx = self.tools.compare.focus;
+        let mut out = Vec::new();
+        for (k, (rect, idx)) in [(r1, a), (r2, b)].into_iter().enumerate() {
+            let title = self.docs[idx].title.clone();
+            let header = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 18.0));
+            let body = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.min.y + 20.0), rect.max);
+            ui.painter().text(header.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, format!("{} {}", if k == fidx { "▶" } else { " " }, title), egui::FontId::proportional(13.0), ui.visuals().text_color());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("cmp", k)));
+            let acts = hexview::show(&mut child, &mut self.docs[idx], &self.cfg.view, &self.table, focused && k == fidx);
+            if k == fidx {
+                self.active = idx;
+                out = acts;
+            }
+        }
+        ui.allocate_rect(full, egui::Sense::hover());
+        Some(out)
+    }
+
+    // ── 대화상자 ──────────────────────────────────────
+
+    pub(super) fn tool_dialogs(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.tools.search.open = false;
+            self.tools.checksum.open = false;
+            self.tools.compare.open = false;
+            self.tools.stats.open = false;
+            self.tools.io.split.open = false;
+            self.tools.io.concat.open = false;
+            self.tools.io.shred.open = false;
+            self.tools.io.export_settings = false;
+            self.tools.dev.close_all();
+        }
+        self.search_dialog(ctx);
+        self.checksum_dialog(ctx);
+        self.stats_window(ctx);
+        self.compare_dialog(ctx);
+        self.replace_prompt(ctx);
+    }
+
+    fn search_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.search.open {
+            return;
+        }
+        let mut open = true;
+        let mut action: Option<u8> = None; // 0 찾기, 1 모두 찾기, 2 바꾸기, 3 모두 바꾸기
+        let enc_label = self.table_enc.label();
+        let busy = self.tools.job.is_some();
+        let title = if self.tools.search.replace { "바꾸기" } else { "찾기" };
+        egui::Window::new(title).id(egui::Id::unique("search_dlg")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let s = &mut self.tools.search;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut s.replace, false, "찾기");
+                ui.selectable_value(&mut s.replace, true, "바꾸기");
+            });
+            ui.separator();
+            egui::Grid::new("sgrid").num_columns(2).show(ui, |ui| {
+                ui.label("찾을 내용:");
+                let r = ui.add(egui::TextEdit::singleline(&mut s.text).desired_width(320.0));
+                if std::mem::take(&mut s.focus) {
+                    r.request_focus();
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    action = Some(if s.replace { 2 } else { 0 });
+                }
+                ui.end_row();
+                if s.replace {
+                    ui.label("바꿀 내용:");
+                    ui.add(egui::TextEdit::singleline(&mut s.repl).desired_width(320.0));
+                    ui.end_row();
+                }
+                ui.label("데이터 형식:");
+                egui::ComboBox::from_id_salt("kind")
+                    .selected_text(match s.params.kind {
+                        Kind::Text => "텍스트 문자열",
+                        Kind::Hex => "16진 값",
+                        Kind::Int => "정수",
+                        Kind::Float => "부동 소수점",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut s.params.kind, Kind::Text, "텍스트 문자열");
+                        ui.selectable_value(&mut s.params.kind, Kind::Hex, "16진 값");
+                        ui.selectable_value(&mut s.params.kind, Kind::Int, "정수");
+                        ui.selectable_value(&mut s.params.kind, Kind::Float, "부동 소수점");
+                    });
+                ui.end_row();
+            });
+            ui.group(|ui| {
+                ui.set_min_width(400.0);
+                match s.params.kind {
+                    Kind::Text => {
+                        ui.horizontal(|ui| {
+                            ui.label("텍스트 인코딩:");
+                            ui.radio_value(&mut s.params.text_enc, TextEnc::Current, enc_label);
+                            ui.radio_value(&mut s.params.text_enc, TextEnc::Utf16Le, "UTF-16 LE");
+                        });
+                        ui.checkbox(&mut s.params.case_sensitive, "대소문자 구분");
+                    }
+                    Kind::Hex => {
+                        ui.label("예: 4D 5A 90 00");
+                    }
+                    Kind::Int => {
+                        ui.horizontal(|ui| {
+                            ui.label("비트 폭:");
+                            for w in IntWidth::ALL {
+                                ui.radio_value(&mut s.params.int_width, w, w.label());
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("바이트 순서:");
+                            ui.radio_value(&mut s.params.big_endian, false, "리틀 엔디언");
+                            ui.radio_value(&mut s.params.big_endian, true, "빅 엔디언");
+                        });
+                        ui.label(RichText::new("부호 있는/없는 정수 모두 가능 (예: -5, 4000000000, 0x1F)").weak());
+                    }
+                    Kind::Float => {
+                        for f in FloatType::ALL {
+                            ui.radio_value(&mut s.params.float_type, f, f.label());
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("바이트 순서:");
+                            ui.radio_value(&mut s.params.big_endian, false, "리틀 엔디언");
+                            ui.radio_value(&mut s.params.big_endian, true, "빅 엔디언");
+                        });
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("검색 방향:");
+                ui.radio_value(&mut s.dir, Direction::Forward, "앞으로");
+                ui.radio_value(&mut s.dir, Direction::Backward, "뒤로");
+                ui.radio_value(&mut s.dir, Direction::All, "전체 (처음부터)");
+            });
+            if s.replace {
+                ui.checkbox(&mut s.prompt, "바꿀 때 확인");
+            }
+            if let Some(e) = &s.error {
+                ui.colored_label(Color32::RED, e);
+            }
+            ui.separator();
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal(|ui| {
+                    if s.replace {
+                        if ui.button("다음 찾기").clicked() {
+                            action = Some(0);
+                        }
+                        if ui.button("바꾸기").clicked() {
+                            action = Some(2);
+                        }
+                        if ui.button("모두 바꾸기").clicked() {
+                            action = Some(3);
+                        }
+                    } else {
+                        if ui.button("찾기").clicked() {
+                            action = Some(0);
+                        }
+                        if ui.button("모두 찾기").clicked() {
+                            action = Some(1);
+                        }
+                    }
+                });
+            });
+        });
+        self.tools.search.open &= open;
+        if let Some(a) = action {
+            self.tools.search.error = None;
+            let dir = self.tools.search.dir;
+            match a {
+                0 => self.start_find(dir != Direction::Backward, dir == Direction::All, None),
+                1 => self.start_find_all(None, false),
+                2 => self.replace_current(),
+                _ => {
+                    let repl = (self.tools.search.repl.clone(), self.tools.search.params.clone());
+                    let prompt = self.tools.search.prompt;
+                    self.start_find_all(Some(repl), prompt);
+                }
+            }
+            // "전체"로 한 번 찾은 뒤에는 이어서 앞으로 찾는다
+            if dir == Direction::All && a == 0 {
+                self.tools.search.dir = Direction::Forward;
+            }
+        }
+    }
+
+    fn replace_prompt(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.tools.prompt else { return };
+        if p.doc >= self.docs.len() {
+            self.tools.prompt = None;
+            return;
+        }
+        if p.idx >= p.matches.len() {
+            let p = self.tools.prompt.take().unwrap();
+            let accepted = p.accepted;
+            if !accepted.is_empty() {
+                self.apply_replace_all(p.doc, &accepted, p.repl);
+            }
+            return;
+        }
+        let (off, l) = p.matches[p.idx];
+        {
+            let d = &mut self.docs[p.doc];
+            if d.selection() != Some((off, off + l as u64)) {
+                d.select(off, off + l as u64);
+            }
+        }
+        let mut choice = None;
+        let (cur, total) = (p.idx + 1, p.matches.len());
+        egui::Window::new("바꾸기 확인").collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-20.0, 60.0]).show(ctx, |ui| {
+            ui.label(format!("오프셋 {off:X}의 항목을 바꿀까요? ({cur}/{total})"));
+            ui.horizontal(|ui| {
+                if ui.button("예").clicked() {
+                    choice = Some(0);
+                }
+                if ui.button("아니요").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("모두").clicked() {
+                    choice = Some(2);
+                }
+                if ui.button("취소").clicked() {
+                    choice = Some(3);
+                }
+            });
+        });
+        let p = self.tools.prompt.as_mut().unwrap();
+        match choice {
+            Some(0) => {
+                p.accepted.push((off, l as u64));
+                p.idx += 1;
+            }
+            Some(1) => p.idx += 1,
+            Some(2) => {
+                for &(o, l) in &p.matches[p.idx..] {
+                    p.accepted.push((o, l as u64));
+                }
+                p.idx = p.matches.len();
+            }
+            Some(_) => {
+                // 지금까지 승인한 것만 바꾼다
+                p.matches.truncate(p.idx);
+            }
+            None => {}
+        }
+    }
+
+    fn checksum_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.checksum.open {
+            return;
+        }
+        let has_sel = self.docs.get(self.active).and_then(|d| d.selection()).is_some();
+        let mut open = true;
+        let mut go = false;
+        egui::Window::new("체크섬 생성").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let c = &mut self.tools.checksum;
+            ui.label("사용 가능한 알고리즘:");
+            egui::Grid::new("algos").num_columns(2).show(ui, |ui| {
+                for (i, a) in Algo::LIST.iter().enumerate() {
+                    ui.checkbox(&mut c.selected[i], a.short_name());
+                    if i % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+            if c.selected[4] {
+                ui.group(|ui| {
+                    ui.label("사용자 설정 체크섬");
+                    ui.horizontal(|ui| {
+                        ui.label("결과 비트 폭:");
+                        for b in [8u32, 16, 32, 64] {
+                            ui.radio_value(&mut c.custom_sum.result_bits, b, b.to_string());
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("더하는 단위 비트 폭:");
+                        for b in [8u32, 16, 32, 64] {
+                            ui.radio_value(&mut c.custom_sum.addend_bits, b, b.to_string());
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("바이트 순서:");
+                        ui.radio_value(&mut c.custom_sum.big_endian, false, "리틀 엔디언");
+                        ui.radio_value(&mut c.custom_sum.big_endian, true, "빅 엔디언");
+                    });
+                });
+            }
+            if c.selected[9] {
+                ui.group(|ui| {
+                    ui.label("사용자 설정 CRC");
+                    ui.horizontal(|ui| {
+                        ui.label("비트 폭:");
+                        ui.add(egui::DragValue::new(&mut c.custom_crc.width).range(8..=64));
+                        if ui.small_button("CRC-32").clicked() {
+                            c.custom_crc = CrcParams::CRC32;
+                            c.crc_text = [format!("{:X}", c.custom_crc.poly), format!("{:X}", c.custom_crc.init), format!("{:X}", c.custom_crc.xor_out)];
+                        }
+                    });
+                    egui::Grid::new("crcp").show(ui, |ui| {
+                        for (label, i) in [("다항식 (16진):", 0), ("초기값 (16진):", 1), ("최종 XOR (16진):", 2)] {
+                            ui.label(label);
+                            ui.text_edit_singleline(&mut c.crc_text[i]);
+                            ui.end_row();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("반사:");
+                        ui.checkbox(&mut c.custom_crc.refin, "입력");
+                        ui.checkbox(&mut c.custom_crc.refout, "출력");
+                    });
+                });
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("범위:");
+                ui.radio_value(&mut c.selection_only, false, "전체");
+                ui.add_enabled_ui(has_sel, |ui| ui.radio_value(&mut c.selection_only, true, "선택 영역"));
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut c.compare, "체크섬과 비교:");
+                ui.add_enabled(c.compare, egui::TextEdit::singleline(&mut c.expected).desired_width(260.0));
+            });
+            if let Some(e) = &c.error {
+                ui.colored_label(Color32::RED, e);
+            }
+            go = ui.button("확인").clicked();
+        });
+        self.tools.checksum.open &= open;
+        if go {
+            let c = &mut self.tools.checksum;
+            let parse = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+            let (poly, init, xo) = (parse(&c.crc_text[0]), parse(&c.crc_text[1]), parse(&c.crc_text[2]));
+            if c.selected[9] && (poly.is_none() || init.is_none() || xo.is_none()) {
+                c.error = Some("CRC 매개변수가 올바른 16진수가 아닙니다.".into());
+                return;
+            }
+            c.custom_crc.poly = poly.unwrap_or(0);
+            c.custom_crc.init = init.unwrap_or(0);
+            c.custom_crc.xor_out = xo.unwrap_or(0);
+            let algos: Vec<Algo> = Algo::LIST
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| c.selected[*i])
+                .map(|(_, a)| match a {
+                    Algo::CustomSum(_) => Algo::CustomSum(c.custom_sum),
+                    Algo::CustomCrc(_) => Algo::CustomCrc(c.custom_crc),
+                    x => *x,
+                })
+                .collect();
+            if algos.is_empty() {
+                c.error = Some("알고리즘을 하나 이상 고르세요.".into());
+                return;
+            }
+            c.error = None;
+            let expected = c.compare.then(|| c.expected.clone());
+            let sel = c.selection_only && has_sel;
+            c.open = false;
+            self.start_checksum(algos, sel, expected);
+        }
+    }
+
+    fn stats_window(&mut self, ctx: &egui::Context) {
+        if !self.tools.stats.open {
+            return;
+        }
+        let mut open = true;
+        let mut refresh = false;
+        let st = &mut self.tools.stats;
+        egui::Window::new(format!("통계 - {}", st.title)).open(&mut open).default_size([640.0, 360.0]).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("범위: {:X} - {:X} ({} 바이트)", st.range.0, st.range.1.saturating_sub(1), st.range.1 - st.range.0));
+                ui.checkbox(&mut st.hide_max, "최대값 숨기기");
+                if ui.button("새로 고침").clicked() {
+                    refresh = true;
+                }
+            });
+            let Some(counts) = &st.counts else {
+                ui.spinner();
+                return;
+            };
+            let (resp, painter) = ui.allocate_painter(ui.available_size().max(egui::vec2(256.0, 160.0)), egui::Sense::hover());
+            let rect = resp.rect;
+            painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+            let mut sorted: Vec<u64> = counts.to_vec();
+            sorted.sort_unstable();
+            let max = if st.hide_max { sorted[254].max(1) } else { sorted[255].max(1) };
+            let bw = rect.width() / 256.0;
+            for (i, &c) in counts.iter().enumerate() {
+                let h = (c as f32 / max as f32).min(1.0) * (rect.height() - 4.0);
+                let x = rect.min.x + i as f32 * bw;
+                let col = if c as f32 > max as f32 { Color32::from_rgb(200, 80, 80) } else { Color32::from_rgb(60, 120, 200) };
+                painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x, rect.max.y - h), egui::pos2(x + bw.max(1.0), rect.max.y)), 0.0, col);
+            }
+            if let Some(p) = resp.hover_pos() {
+                let i = (((p.x - rect.min.x) / bw) as usize).min(255);
+                let c = counts[i];
+                let pct = if st.total > 0 { c as f64 * 100.0 / st.total as f64 } else { 0.0 };
+                resp.on_hover_text(format!("{i:02X}h ({i}): {c} ({pct:.3}%)"));
+            }
+        });
+        self.tools.stats.open &= open;
+        if refresh {
+            self.start_stats();
+        }
+    }
+
+    fn compare_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.compare.open {
+            return;
+        }
+        let mut open = true;
+        let mut ok = false;
+        let mut browse: Option<usize> = None;
+        let titles: Vec<String> = self.docs.iter().map(|d| d.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| d.title.clone())).collect();
+        egui::Window::new("비교").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let c = &mut self.tools.compare;
+            for (k, label) in ["1. 비교 대상:", "2. 비교 대상:"].iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(*label);
+                    let v = if k == 0 { &mut c.a } else { &mut c.b };
+                    egui::ComboBox::from_id_salt(("cmpsel", k)).width(360.0).selected_text(titles.get(*v).cloned().unwrap_or_default()).show_ui(ui, |ui| {
+                        for (i, t) in titles.iter().enumerate() {
+                            ui.selectable_value(v, i, t);
+                        }
+                    });
+                    if ui.button("...").on_hover_text("파일 찾아보기").clicked() {
+                        browse = Some(k);
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label("창 배치:");
+                ui.radio_value(&mut c.vertical, false, "좌우");
+                ui.radio_value(&mut c.vertical, true, "위아래");
+            });
+            if c.a == c.b {
+                ui.colored_label(Color32::RED, "서로 다른 두 파일을 고르세요.");
+            }
+            ok = ui.add_enabled(c.a != c.b, Button::new("확인")).clicked();
+        });
+        self.tools.compare.open &= open;
+        if let Some(k) = browse {
+            if let Some(p) = rfd::FileDialog::new().set_title("비교할 파일").pick_file() {
+                let before = self.active;
+                self.open_path(p);
+                let idx = self.active;
+                self.active = before;
+                if k == 0 {
+                    self.tools.compare.a = idx;
+                } else {
+                    self.tools.compare.b = idx;
+                }
+            }
+        }
+        if ok {
+            let (a, b) = (self.tools.compare.a, self.tools.compare.b);
+            self.tools.compare.open = false;
+            self.tools.compare.active = Some((a, b));
+            self.tools.compare.focus = 0;
+            for i in [a, b] {
+                self.docs[i].set_caret(0, false);
+            }
+            self.tools.job = Some(Job::Compare { a, b, pos: 0, start: 0, forward: true });
+        }
+    }
+
+    /// 상태 표시줄의 작업 진행률과 취소 버튼.
+    pub(super) fn job_status(&mut self, ui: &mut Ui) {
+        let Some(job) = &self.tools.job else { return };
+        let (label, frac) = match job {
+            Job::Find { doc, job, .. } | Job::FindAll { doc, job, .. } => ("검색 중", self.docs.get(*doc).map(|d| job.progress(d.len())).unwrap_or(1.0)),
+            Job::Checksum { pos, start, end, .. } => ("체크섬 계산 중", (*pos - *start) as f32 / (*end - *start).max(1) as f32),
+            Job::Stats { pos, start, end, .. } => ("통계 계산 중", (*pos - *start) as f32 / (*end - *start).max(1) as f32),
+            Job::Compare { a, pos, start, forward, .. } => {
+                let len = self.docs.get(*a).map(|d| d.len()).unwrap_or(1).max(1);
+                ("비교 중", if *forward { (*pos - (*start).min(*pos)) as f32 / len as f32 } else { 1.0 - *pos as f32 / len as f32 })
+            }
+            Job::Export(j) => (if j.out.is_some() { "내보내는 중" } else { "복사하는 중" }, j.exp.progress()),
+            Job::FileOp(op) => (op.label(), op.progress()),
+            Job::Clone(j) => ("디스크 복제 중", j.progress()),
+        };
+        ui.separator();
+        ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).desired_width(160.0).text(label));
+        if ui.small_button("취소").clicked() {
+            self.tools.job = None;
+        }
+    }
+}
+
+/// 메모리 바이트를 DataSource로 (선택 영역 일치 확인용).
+struct MemSource(Vec<u8>);
+
+impl crate::source::DataSource for MemSource {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let o = offset as usize;
+        let n = buf.len().min(self.0.len().saturating_sub(o));
+        buf[..n].copy_from_slice(&self.0[o..o + n]);
+        Ok(n)
+    }
+}

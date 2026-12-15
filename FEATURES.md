@@ -1,0 +1,163 @@
+# Feature checklist
+
+rhex aims to cover the complete feature set of the classic freeware hex editor HxD 2.5 first, and only then add new ideas.
+This file tracks that goal.
+
+Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` not yet
+
+---
+
+## Progress
+
+- Phase 1 – core hex editor: done
+- Phase 2 – find & replace, data inspector, checksums, statistics, file compare: done
+- Phase 3 – import/export, copy as code, printing, file split/concatenate/shred: done
+- Phase 4 – disk editor, disk images, disk cloning, RAM (process memory) editor: done (disk writes verified on a temporary VHD)
+
+## A. Core hex editor
+
+- [x] Offset / hex / text columns
+- [x] Opens files of any size instantly (over 4 GB, reads only what is shown)
+- [~] Shares files safely with other programs  (opened with read/write/delete sharing, handle released on save; automatic release when idle is not done yet)
+- [x] Overwrite / insert mode (Insert key)
+- [x] Nibble-wise hex input, character input in the text column
+- [x] Unlimited undo / redo (Ctrl+Z / Ctrl+Shift+Z)
+- [x] Modified bytes highlighted
+- [~] Alternating hex column colors  (colors not configurable yet)
+- [x] Ghost caret in the inactive column
+- [x] Mouse, Shift and keyboard selection, select all (Ctrl+A)
+- [~] Undefined sections (from Intel Hex / S-Record gaps): shown, deleted, overwritten, with undo  (not auto-folded yet; saved as zeros)
+- [x] Unreadable bytes shown as `??`
+- [ ] Horizontal mouse wheel and touch pan scrolling
+- [x] Fast, flicker-free drawing
+- [x] Bookmarks: Ctrl+Shift+0…9 to set, Ctrl+0…9 to jump
+
+## B. File menu
+
+- [x] New (Ctrl+N)
+- [x] Open (Ctrl+O), recent files, recent disk images
+- [x] Open disk (Ctrl+Shift+D)
+- [x] Open disk image (choose sector size)
+- [x] Open main memory / RAM (Ctrl+Shift+M)
+- [x] Save (Ctrl+S), Save as, Save all
+- [x] Save selection only
+- [x] Close (Ctrl+F4), Close all
+- [x] Import: Intel Hex, Motorola S-Record, extended Tektronix (gaps become undefined sections)
+- [x] Export (see F)
+- [~] Print (Ctrl+P): all / selection / page range  (up to 16 MB per print job)
+- [x] Exit
+
+## C. Edit menu
+
+- [x] Cut (Ctrl+X), Copy (Ctrl+C)
+- [x] Paste insert (Ctrl+V), Paste overwrite (Ctrl+B)
+- [x] Delete (Del)
+- [x] Copy as: Pascal, C, C#, Java, VB.NET, PureBasic, editor view, HTML, RTF, TeX
+- [x] Copy current offset
+- [x] Select block (Ctrl+E): start + end or length, hex/dec/oct
+- [x] Insert bytes: count + fill pattern
+- [~] Fill selection: hex pattern or random bytes in a range  (the "write directly, no undo" option is not done yet)
+- [ ] Internal clipboard without the 4 GB limit
+
+## D. Search menu
+
+- [x] Find (Ctrl+F): text / hex values / integers / floating point
+  - Text: code page, UTF-16 LE, case sensitivity
+  - Integers: 8/16/24/32/64-bit or "any", signed/unsigned, byte order
+  - Floats: Single, Double, Real48, Extended (80-bit)
+  - Direction: forward / backward / from start, "Find all" result list
+- [x] Find next (F3), find previous (Shift+F3)
+- [x] Replace (Ctrl+R) with prompt, Replace all (fast even for millions of hits)
+- [x] Go to (Ctrl+G): hex/dec/oct, from start / current / end, unfolds folded ranges
+
+## E. View menu
+
+- [x] Hex and text / hex only / text only
+- [ ] Character filter for the text column
+- [x] Bytes per row, fit to window width
+- [x] Byte grouping 1 / 2 / 4 / 8 / 16
+- [x] Character sets: Windows (ANSI), DOS/IBM-ASCII (OEM), Macintosh, EBCDIC
+- [x] Offset base: hex / dec / oct
+- [x] Refresh (F5)
+- [x] Tool panels: data inspector, checksums, search results, memory sections
+- [ ] Cycle tool windows (Alt+F7 / Alt+Shift+F7)
+- [ ] Toolbar customization
+
+## F. Export formats
+
+- [x] Source code: Pascal, C, C#, Java, Visual Basic .NET, PureBasic (bytes per line or max columns)
+- [x] Formatted: editor view (plain text), HTML, RTF, TeX
+- [x] Motorola S19 / S28 / S37 (up to 250 bytes per record)
+- [x] Intel Hex 16 / 20 / 32-bit (up to 255 bytes per record)
+- [x] Raw data, hex values, decoded text
+- [x] Undefined / unreadable ranges are skipped (sparse Hex / S-Record output)
+
+## G. Analysis menu
+
+- [x] Checksums & hashes: Checksum-8/16/32/64, custom checksum, CRC-16, CRC-16/CCITT-FALSE, CRC-32, CRC-32C, custom CRC, SHA-1, SHA-256, SHA-384, SHA-512, MD2, MD4, MD5
+  - Whole file or selection, compare with an expected value
+  - Result panel: copy, copy details, remove, refresh
+- [x] Custom checksum: result width, word width, byte order
+- [x] Custom CRC: width, polynomial, init, final XOR, reflect in/out
+- [x] Statistics: byte value histogram, "hide maximum"
+- [x] File compare (Ctrl+K): next difference (F6), previous difference (Shift+F6)
+
+## H. Data inspector
+
+- [x] Types: binary, Int8/UInt8, Int16/UInt16, Int24/UInt24, Int32/UInt32, Int64/UInt64, LEB128/ULEB128, Single, Double, Real48, Extended (80-bit), DOS date, DOS time, DOS date-time, FILETIME, OLE time, time_t (32/64), ANSI char, wide char, UTF-8 code point, GUID, x86-16/32/64 disassembly
+- [x] Edit values in place, with clear error messages
+- [x] Little / big endian
+- [x] Integers as hex (signed hex supported)
+- [x] Pointer links: "go to" next to integer rows (signed = relative, unsigned = absolute)
+- [x] Array navigation: first / previous / next / last element
+- [ ] Settings: choose, reorder and rename types
+- [ ] Plugin DLL interface
+
+## I. Disk editor
+
+- [x] Open disk dialog: logical volumes, physical disks, optical and floppy drives, with hardware ID, size and type
+- [x] Open read-only option (default configurable); the Windows system disk is always read-only
+- [x] Raw sector-aligned read and write
+- [x] Locks and dismounts the affected volumes when saving (retries, then forces a dismount)
+- [x] Sector toolbar: first / previous / next / last sector, jump to sector, sector count
+- [x] Sector size setting for disk images
+- [x] Volume size covers the whole volume, not just the file system
+- [~] Disk clone / restore (disk ↔ disk, disk ↔ image file)  (disk ↔ image verified; disk → disk uses the same code but is untested)
+
+## J. RAM editor (process memory)
+
+- [x] Process list: PID, name, 32/64-bit, sortable, searchable
+- [x] Read and write virtual memory of 32- and 64-bit processes
+- [x] Data folding: inaccessible ranges hidden by default (optional)
+- [x] Memory section panel: regions with protection, type and module name
+
+Protected processes (PPL) and anti-cheat protected games are out of scope: no kernel driver, no bypasses.
+
+## K. Tools menu
+
+- [x] File split: piece size (with presets), naming pattern
+- [x] File concatenate: ordered file list, output file
+- [x] File shredder: zero pass, DoD method, random passes; closes open documents first
+- [x] Disk clone
+- [ ] Options dialog (see L)
+
+## L. Options
+
+- [~] General: disk write warning (done); other confirmations not yet
+- [x] Safety: open disks read-only by default, make .bak backup files
+- [ ] Explorer context menu integration
+- [ ] Misc: maximize on start, multiple instances, settings location
+- [ ] Formatting: per-element colors, font styles, font choice
+- [~] View settings  (in the View menu instead of a dialog)
+- [~] Export settings  ("Export settings…" in the Export menu)
+
+## M. Application
+
+- [ ] MDI layouts: cascade, tile horizontally / vertically
+- [ ] Dockable panels
+- [~] Elevation when needed  ("Restart as administrator" button; you confirm the UAC prompt)
+- [x] Open files from the command line
+- [ ] Multiple languages (UI is Korean only right now; English is planned)
+- [ ] Installer / portable package
+- [ ] Update check
+- [x] About dialog

@@ -1,0 +1,32 @@
+[package]
+name = "rhex"
+version = "0.1.0"
+edition = "2024"
+description = "Fast hex editor, disk editor and RAM editor for Windows - a free open-source HxD alternative written in Rust"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/helord/rhex"
+readme = "README.md"
+keywords = ["hex-editor", "disk-editor", "memory-editor", "binary", "windows"]
+categories = ["development-tools", "filesystem", "gui"]
+
+[dependencies]
+eframe = "0.38"
+egui = "0.38"
+rfd = "0.18"
+arboard = "3.7"
+digest = "0.11"
+md2 = "0.11"
+md4 = "0.11"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "intel"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Controls_Dialogs", "Win32_Storage_Xps", "Win32_System_SystemInformation", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Diagnostics_Debug", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_Security", "Win32_UI_Shell", "Win32_System_WindowsProgramming"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package."*"]
+opt-level = 2
