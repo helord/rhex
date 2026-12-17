@@ -13,7 +13,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - Phase 2 – find & replace, data inspector, checksums, statistics, file compare: done
 - Phase 3 – import/export, copy as code, printing, file split/concatenate/shred: done
 - Phase 4 – disk editor, disk images, disk cloning, RAM (process memory) editor: done (disk writes verified on a temporary VHD)
-- Phase 5 – English UI, options dialog, character filter, remaining editor behaviors: in progress
+- Phase 5 – English UI, options dialog, filtered-text handling, remaining editor behaviors: in progress
 
 ## A. Core hex editor
 
@@ -74,7 +74,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 ## E. View menu
 
 - [x] Hex and text / hex only / text only
-- [ ] Character filter for the text column
+- [x] Copying text keeps control characters; NUL becomes U+FFFD on the Windows clipboard, with an optional warning (HxD's own character filter menu is hidden in HxD 2.5, so it is not reproduced)
 - [x] Bytes per row, fit to window width
 - [x] Byte grouping 1 / 2 / 4 / 8 / 16
 - [x] Character sets: Windows (ANSI), DOS/IBM-ASCII (OEM), Macintosh, EBCDIC

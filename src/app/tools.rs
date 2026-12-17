@@ -233,7 +233,13 @@ impl App {
                     if let Ok(bytes) = d.read_range(a, b) {
                         s.text = match s.params.kind {
                             Kind::Hex => bytes.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" "),
-                            Kind::Text => bytes.iter().map(|&x| self.table.display(x)).collect(),
+                            Kind::Text => {
+                                let (t, filtered) = self.table.to_text(&bytes);
+                                if filtered && self.cfg.warn_filtered_sel {
+                                    self.filter_note = Some(false);
+                                }
+                                t
+                            }
                             _ => s.text.clone(),
                         };
                     }

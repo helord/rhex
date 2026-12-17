@@ -13,12 +13,6 @@ mod fileio;
 mod tools;
 use tools::Tools;
 
-/// 아직 구현하지 않은 메뉴 항목 표시(비활성).
-fn todo_item(ui: &mut Ui, label: &str, shortcut: &str) {
-    ui.add_enabled(false, Button::new(label).shortcut_text(shortcut))
-        .on_disabled_hover_text(t!("다음 단계에서 구현 예정", "Planned for a later phase"));
-}
-
 fn parse_num(s: &str, base: OffsetBase) -> Option<u64> {
     let s = s.trim().replace(['_', ' '], "");
     if s.is_empty() {
@@ -100,6 +94,8 @@ pub struct App {
     allow_exit: bool,
     about: bool,
     message: Option<String>,
+    /// Filtered-text notice to show: Some(true) = clipboard copy, Some(false) = selection used as text
+    filter_note: Option<bool>,
     status: String,
     tools: Tools,
     quit_now: bool,
@@ -119,6 +115,7 @@ impl App {
             cfg,
             untitled: 0,
             clip_internal: None,
+            filter_note: None,
             goto: GotoDlg::default(),
             block: BlockDlg::default(),
             bpr: BprDlg::default(),
@@ -296,7 +293,13 @@ impl App {
                 .map(|b| if upper { format!("{b:02X}") } else { format!("{b:02x}") })
                 .collect::<Vec<_>>()
                 .join(" "),
-            Column::Text => bytes.iter().map(|&b| self.table.display(b)).collect(),
+            Column::Text => {
+                let (t, filtered) = self.table.to_text(&bytes);
+                if filtered && self.cfg.warn_filtered_clip {
+                    self.filter_note = Some(true);
+                }
+                t
+            }
         };
         if let Ok(mut cb) = arboard::Clipboard::new() {
             let _ = cb.set_text(text.clone());
@@ -717,7 +720,6 @@ impl App {
                 changed |= ui.radio_value(&mut v.mode, DisplayMode::Hex, t!("16진수만", "Hex only")).clicked();
                 changed |= ui.radio_value(&mut v.mode, DisplayMode::Text, t!("텍스트만", "Text only")).clicked();
                 ui.separator();
-                todo_item(ui, t!("문자 필터...", "Character filter..."), "");
                 if ui.button(t!("행당 바이트...", "Bytes per row...")).clicked() {
                     self.bpr.text = v.bytes_per_row.to_string();
                     self.bpr.open = true;
@@ -1199,6 +1201,42 @@ impl App {
             }
         }
 
+        // 텍스트에 NUL이 있어 U+FFFD로 바꿨다는 알림 (HxD와 같은 내용, '다시 보지 않기' 가능)
+        if let Some(clip) = self.filter_note {
+            let mut hide = false;
+            let m = egui::Modal::new(egui::Id::new("filter_note")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                if clip {
+                    ui.label(t!(
+                        "클립보드에 복사한 텍스트가 필터링되었습니다. Windows 클립보드에서는 Null 문자가 문자열의 끝으로 해석되므로 �로 바꿨습니다.\n\nrhex 안에서 붙여넣을 때는 필터링되지 않은 원래 바이트를 쓰므로, 다른 프로그램과 데이터를 주고받을 때만 영향이 있습니다.",
+                        "The text copied to the clipboard was filtered. Null characters end a string on the Windows clipboard, so they were replaced with �.\n\nPasting inside rhex uses the original, unfiltered bytes, so this only matters when exchanging data with other programs."
+                    ));
+                } else {
+                    ui.label(t!(
+                        "선택한 텍스트가 필터링되었습니다. Null 문자는 텍스트 입력란에서 문자열의 끝으로 해석되므로 �로 바꿨습니다.",
+                        "The selected text was filtered. Null characters end a string in a text field, so they were replaced with �."
+                    ));
+                }
+                ui.add_space(6.0);
+                ui.checkbox(&mut hide, t!("이 알림을 다시 표시하지 않기", "Don't show this message again"));
+                ui.add_space(4.0);
+                if ui.button(t!("확인", "OK")).clicked() {
+                    ui.close();
+                }
+            });
+            if hide {
+                if clip {
+                    self.cfg.warn_filtered_clip = false;
+                } else {
+                    self.cfg.warn_filtered_sel = false;
+                }
+                self.cfg.save();
+            }
+            if m.should_close() {
+                self.filter_note = None;
+            }
+        }
+
         // 저장 안 된 변경 확인
         if let Some(p) = &self.pending {
             let idx = match p {
@@ -1289,7 +1327,7 @@ impl eframe::App for App {
             self.table_enc = self.cfg.view.encoding;
         }
 
-        let modal_open = self.pending.is_some() || self.message.is_some();
+        let modal_open = self.pending.is_some() || self.message.is_some() || self.filter_note.is_some();
         if !modal_open && self.tools.prompt.is_none() && !self.tools.opts.is_open() {
             self.shortcuts(&ctx);
             self.tools_shortcuts(&ctx);
