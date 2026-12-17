@@ -147,6 +147,8 @@ fn styled_text(painter: &egui::Painter, pos: Pos2, s: String, font: &FontId, fg:
 }
 /// 한 프레임의 배치 정보.
 struct Layout {
+    /// x of the offset column (already shifted by the horizontal scroll)
+    left: f32,
     cw: f32,
     rh: f32,
     bpr: usize,
@@ -276,8 +278,8 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette,
 
     let full = ui.available_rect_before_wrap();
     let sb_w = 16.0;
-    let area = Rect::from_min_max(full.min, Pos2::new(full.max.x - sb_w, full.max.y));
-    let sb_rect = Rect::from_min_max(Pos2::new(full.max.x - sb_w, full.min.y), full.max);
+    let mut area = Rect::from_min_max(full.min, Pos2::new(full.max.x - sb_w, full.max.y));
+    let mut sb_rect = Rect::from_min_max(Pos2::new(full.max.x - sb_w, full.min.y), full.max);
 
     let len = doc.len();
     let off_digits = offset_digits(view.offset_base, len);
@@ -288,7 +290,27 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette,
         view.bytes_per_row.max(1)
     };
 
-    let left = area.min.x + 6.0;
+    // 내용 폭이 창보다 넓으면 가로 스크롤 (아래에 가로 스크롤바)
+    let content_w = {
+        let mut chars = off_digits + 2;
+        if view.mode != DisplayMode::Text {
+            chars += Layout::hex_width_chars(bpr, group) + 2;
+        }
+        if view.mode != DisplayMode::Hex {
+            chars += bpr + 1;
+        }
+        chars as f32 * cw + 12.0
+    };
+    let hsb_h = 14.0;
+    let max_scroll_x = (content_w - area.width()).max(0.0);
+    let hsb_rect = (max_scroll_x > 0.0).then(|| {
+        area.max.y -= hsb_h;
+        sb_rect.max.y -= hsb_h;
+        Rect::from_min_max(Pos2::new(area.min.x, area.max.y), Pos2::new(area.max.x, area.max.y + hsb_h))
+    });
+    doc.scroll_x = doc.scroll_x.clamp(0.0, max_scroll_x);
+
+    let left = area.min.x + 6.0 - doc.scroll_x;
     let mut x = left + (off_digits + 2) as f32 * cw;
     let hex_x = if view.mode != DisplayMode::Text {
         let hx = x;
@@ -301,15 +323,21 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette,
 
     let data_top = area.min.y + rh + 4.0;
     let rows_visible = (((area.max.y - data_top) / rh).floor().max(1.0)) as u64;
+    doc.prune_undefined_folds();
     let map = RowMap::new(&doc.folds, bpr as u64);
     let total_rows = map.total(len / bpr as u64 + 1);
-    let lay = Layout { cw, rh, bpr, group, off_digits, data_top, hex_x, text_x, rows_visible, total_rows, map };
+    let lay = Layout { left, cw, rh, bpr, group, off_digits, data_top, hex_x, text_x, rows_visible, total_rows, map };
 
     let response = ui.allocate_rect(area, Sense::click_and_drag());
     let max_top = total_rows.saturating_sub(rows_visible);
 
     // ── 마우스 휠
     if response.hovered() {
+        // 가로 휠·터치패드 가로 이동·Shift+휠(egui가 가로로 바꿔 준다)
+        let dx = ui.input(|i| i.smooth_scroll_delta.x);
+        if dx != 0.0 {
+            doc.scroll_x = (doc.scroll_x - dx).clamp(0.0, max_scroll_x);
+        }
         let dy = ui.input(|i| i.smooth_scroll_delta.y);
         if dy != 0.0 {
             doc.scroll_accum -= dy / rh;
@@ -414,12 +442,29 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette,
         } else if row >= doc.top_row + rows_visible {
             doc.top_row = row + 1 - rows_visible;
         }
+        // 가로: 캐럿이 있는 칸이 보이도록
+        if max_scroll_x > 0.0 {
+            let i = (doc.caret % bpr as u64) as usize;
+            let (x0, w) = match (doc.column, lay.hex_x, lay.text_x) {
+                (Column::Text, _, Some(_)) | (Column::Hex, None, Some(_)) => (lay.text_byte_x(i), cw),
+                _ => (lay.hex_byte_x(i), 2.0 * cw),
+            };
+            let (x0, x1) = (x0 + doc.scroll_x - area.min.x, x0 + w + doc.scroll_x - area.min.x);
+            if x0 < doc.scroll_x {
+                doc.scroll_x = (x0 - cw).max(0.0);
+            } else if x1 > doc.scroll_x + area.width() {
+                doc.scroll_x = (x1 + cw - area.width()).min(max_scroll_x);
+            }
+        }
         doc.want_caret_visible = false;
     }
     doc.top_row = doc.top_row.min(max_top);
 
     // ── 스크롤바
     scrollbar(ui, sb_rect, doc, total_rows, rows_visible);
+    if let Some(r) = hsb_rect {
+        hscrollbar(ui, r, doc, max_scroll_x, area.width());
+    }
 
     // ── 그리기
     paint(ui, area, doc, view, table, &lay, &c, &font, focused);
@@ -596,11 +641,41 @@ fn scrollbar(ui: &mut Ui, rect: Rect, doc: &mut Document, total_rows: u64, rows_
     painter.rect_filled(thumb, CornerRadius::same(4), col);
 }
 
+/// 가로 스크롤바 (내용이 창보다 넓을 때만).
+fn hscrollbar(ui: &mut Ui, rect: Rect, doc: &mut Document, max_scroll: f32, view_w: f32) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
+    let track = rect.shrink(2.0);
+    let total = view_w + max_scroll;
+    let thumb_w = (track.width() * view_w / total).max(24.0).min(track.width());
+    let free = (track.width() - thumb_w).max(1.0);
+    let thumb_x = track.min.x + free * (doc.scroll_x / max_scroll);
+    let thumb = Rect::from_min_size(Pos2::new(thumb_x, track.min.y), Vec2::new(thumb_w, track.height()));
+    let id = ui.scope_id().with("hex_hscrollbar");
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let grab_id = id.with("grab");
+    if resp.drag_started() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let grab = if thumb.contains(p) { p.x - thumb.min.x } else { thumb_w / 2.0 };
+            ui.memory_mut(|m| m.data.insert_temp(grab_id, grab));
+        }
+    }
+    if resp.dragged() || resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let grab: f32 = ui.memory(|m| m.data.get_temp(grab_id)).unwrap_or(thumb_w / 2.0);
+            let x = (p.x - grab - track.min.x).clamp(0.0, free);
+            doc.scroll_x = x / free * max_scroll;
+        }
+    }
+    let col = if resp.dragged() || resp.hovered() { ui.visuals().widgets.hovered.bg_fill } else { ui.visuals().widgets.inactive.bg_fill };
+    painter.rect_filled(thumb, CornerRadius::same(4), col);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table: &CharTable, lay: &Layout, c: &Colors, font: &FontId, focused: bool) {
     let painter = ui.painter_at(area);
     painter.rect_filled(area, CornerRadius::ZERO, c.bg);
-    let left = area.min.x + 6.0;
+    let left = lay.left;
     let cw = lay.cw;
     let bpr = lay.bpr;
     if c.offset_bg != c.bg {

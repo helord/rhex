@@ -9,6 +9,9 @@ use std::path::PathBuf;
 
 mod devices;
 mod options;
+mod toolwin;
+mod fill;
+use fill::FillDlg;
 mod fileio;
 mod tools;
 use tools::Tools;
@@ -62,15 +65,6 @@ struct InsertDlg {
     error: Option<String>,
 }
 
-#[derive(Default)]
-struct FillDlg {
-    open: bool,
-    random: bool,
-    pattern: String,
-    lo: String,
-    hi: String,
-    error: Option<String>,
-}
 
 enum Pending {
     Close(usize),
@@ -85,6 +79,8 @@ pub struct App {
     table_enc: Encoding,
     untitled: usize,
     clip_internal: Option<(String, Vec<u8>)>,
+    /// Large copy kept in a temporary file, valid while the system clipboard sequence number is unchanged
+    clip_ext: Option<(u32, std::sync::Arc<crate::extfile::ExtFile>)>,
     goto: GotoDlg,
     block: BlockDlg,
     bpr: BprDlg,
@@ -115,6 +111,7 @@ impl App {
             cfg,
             untitled: 0,
             clip_internal: None,
+            clip_ext: None,
             filter_note: None,
             goto: GotoDlg::default(),
             block: BlockDlg::default(),
@@ -279,11 +276,29 @@ impl App {
     // ── 클립보드 ─────────────────────────────────────
 
     fn copy(&mut self) {
+        self.copy_or_cut(false);
+    }
+
+    /// Copies the selection (and deletes it for cut). Selections over 16 MB go to a temporary file
+    /// in a background job; the selection is deleted when that job has finished.
+    fn copy_or_cut(&mut self, cut: bool) {
+        const BIG: u64 = 16 << 20;
         let upper = self.cfg.view.upper_hex;
-        let Some(d) = self.docs.get_mut(self.active) else { return };
+        let active = self.active;
+        let Some(d) = self.docs.get_mut(active) else { return };
         let Some((s, e)) = d.selection() else { return };
-        if e - s > 256 * 1024 * 1024 {
-            self.message = Some(t!("256MB보다 큰 영역은 아직 복사할 수 없습니다.", "Ranges larger than 256 MB cannot be copied yet.").into());
+        if e - s > BIG {
+            if self.tools.job.is_some() {
+                self.message = Some(t!("다른 작업이 진행 중입니다.", "Another task is running.").into());
+                return;
+            }
+            match crate::extfile::ExtWriter::create() {
+                Ok(w) => {
+                    let version = d.buf.version();
+                    self.tools.job = Some(tools::Job::ClipCopy(Box::new(tools::ClipCopy { doc: active, start: s, pos: s, end: e, version, writer: w, cut })));
+                }
+                Err(e) => self.message = Some(tf!("임시 파일을 만들 수 없습니다: {e}", "Cannot create a temporary file: {e}")),
+            }
             return;
         }
         let Ok(bytes) = d.read_range(s, e) else { return };
@@ -305,6 +320,31 @@ impl App {
             let _ = cb.set_text(text.clone());
         }
         self.clip_internal = Some((text, bytes));
+        self.clip_ext = None;
+        if cut {
+            if let Some(d) = self.docs.get_mut(active) {
+                d.delete_selection();
+            }
+        }
+    }
+
+    /// Puts a large copy on the internal clipboard; the system clipboard gets a short note.
+    pub(super) fn set_clip_ext(&mut self, ext: crate::extfile::ExtFile) {
+        let note = tf!(
+            "[rhex] 바이너리 데이터 {} 바이트 - rhex에서 붙여넣으세요.",
+            "[rhex] {} bytes of binary data - paste it in rhex.",
+            ext.len()
+        );
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(note);
+        }
+        self.clip_internal = None;
+        self.clip_ext = Some((clipboard_seq(), std::sync::Arc::new(ext)));
+    }
+
+    /// The large internal copy, if nothing else was copied to the system clipboard since.
+    fn current_clip_ext(&self) -> Option<std::sync::Arc<crate::extfile::ExtFile>> {
+        self.clip_ext.as_ref().filter(|(seq, _)| *seq == clipboard_seq()).map(|(_, e)| e.clone())
     }
 
     fn clipboard_text() -> Option<String> {
@@ -334,6 +374,13 @@ impl App {
     }
 
     fn paste(&mut self, text: Option<String>, overwrite: bool) {
+        if let Some(ext) = self.current_clip_ext() {
+            if let Some(d) = self.doc() {
+                d.paste_ext(&ext, overwrite);
+            }
+            return;
+        }
+        self.clip_ext = None;
         let Some(text) = text.or_else(Self::clipboard_text) else { return };
         let Some(col) = self.docs.get(self.active).map(|d| d.column) else { return };
         let bytes = self.clip_bytes(&text, col);
@@ -356,9 +403,8 @@ impl App {
     fn run_menu_cmd(&mut self, cmd: MenuCmd, ctx: &egui::Context) {
         match cmd {
             MenuCmd::Cut => {
-                self.copy();
-                if let Some(d) = self.doc() {
-                    d.delete_selection();
+                if self.doc().is_some() {
+                    self.copy_or_cut(true);
                 }
             }
             MenuCmd::Copy => self.copy(),
@@ -452,7 +498,7 @@ impl App {
             if let Some(d) = self.doc() {
                 if !d.is_modified() {
                     d.reload();
-                    if !fold {
+                    if !fold && d.device.is_some() {
                         d.folds.clear();
                     }
                 }
@@ -945,7 +991,7 @@ impl App {
             self.block.open = false;
             self.bpr.open = false;
             self.insert.open = false;
-            self.fill.open = false;
+            self.fill.close();
             self.about = false;
         }
 
@@ -1119,63 +1165,7 @@ impl App {
             self.insert.open = open;
         }
 
-        // 선택 영역 채우기
-        if self.fill.open {
-            let mut open = true;
-            let mut ok = false;
-            egui::Window::new(t!("선택 영역 채우기", "Fill selection")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.radio_value(&mut self.fill.random, false, t!("16진 패턴:", "Hex pattern:"));
-                ui.add_enabled(!self.fill.random, egui::TextEdit::singleline(&mut self.fill.pattern));
-                ui.radio_value(&mut self.fill.random, true, t!("임의의 바이트 (범위, 10진수):", "Random bytes (range, decimal):"));
-                ui.add_enabled_ui(self.fill.random, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.fill.lo).desired_width(50.0).hint_text("0"));
-                        ui.label("-");
-                        ui.add(egui::TextEdit::singleline(&mut self.fill.hi).desired_width(50.0).hint_text("255"));
-                    });
-                });
-                if let Some(e) = &self.fill.error {
-                    ui.colored_label(egui::Color32::RED, e);
-                }
-                ok = ui.button(t!("확인", "OK")).clicked();
-            });
-            if ok {
-                let sel = self.docs.get(self.active).and_then(|d| d.selection());
-                if let Some((s, e)) = sel {
-                    let n = (e - s) as usize;
-                    let data: Option<Vec<u8>> = if self.fill.random {
-                        let lo: u8 = self.fill.lo.trim().parse().unwrap_or(0);
-                        let hi: u8 = if self.fill.hi.trim().is_empty() { 255 } else { self.fill.hi.trim().parse().unwrap_or(255) };
-                        if lo > hi {
-                            None
-                        } else {
-                            let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
-                            let span = hi as u64 - lo as u64 + 1;
-                            Some((0..n).map(|_| {
-                                seed ^= seed << 13;
-                                seed ^= seed >> 7;
-                                seed ^= seed << 17;
-                                (lo as u64 + seed % span) as u8
-                            }).collect())
-                        }
-                    } else {
-                        parse_hex(&self.fill.pattern).map(|p| p.iter().copied().cycle().take(n).collect())
-                    };
-                    match data {
-                        Some(data) if n <= 1 << 30 => {
-                            if let Some(d) = self.doc() {
-                                d.overwrite_range(s, &data);
-                            }
-                            open = false;
-                        }
-                        _ => self.fill.error = Some(t!("패턴 또는 범위가 올바르지 않습니다.", "Invalid pattern or range.").into()),
-                    }
-                } else {
-                    open = false;
-                }
-            }
-            self.fill.open = open;
-        }
+        self.fill_dialog(ctx);
 
         // 정보
         if self.about {
@@ -1327,8 +1317,19 @@ impl eframe::App for App {
             self.table_enc = self.cfg.view.encoding;
         }
 
+        // 쓰지 않는 파일 핸들은 닫아 둔다(다른 프로그램이 파일을 바꾸거나 지울 수 있게)
+        if self.tools.job.is_none() {
+            for d in &mut self.docs {
+                d.buf.source.release_idle(std::time::Duration::from_secs(3));
+            }
+            if !self.docs.is_empty() {
+                ctx.request_repaint_after(std::time::Duration::from_secs(4));
+            }
+        }
+
         let modal_open = self.pending.is_some() || self.message.is_some() || self.filter_note.is_some();
         if !modal_open && self.tools.prompt.is_none() && !self.tools.opts.is_open() {
+            self.tool_window_keys(&ctx);
             self.shortcuts(&ctx);
             self.tools_shortcuts(&ctx);
         }
@@ -1343,8 +1344,10 @@ impl eframe::App for App {
         if self.docs.get(self.active).is_some_and(|d| d.buf.source.sector_size().is_some()) {
             egui::Panel::top("sector_bar").show(ui, |ui| self.sector_toolbar(ui));
         }
+        let mut tool_rects: Vec<(Option<toolwin::ToolWin>, egui::Rect)> = Vec::new();
         if self.tools.dev.show_sections && self.has_sections() {
-            egui::Panel::left("sections").resizable(true).default_size(470.0).min_size(200.0).show(ui, |ui| self.sections_panel(ui));
+            let r = egui::Panel::left("sections").resizable(true).default_size(470.0).min_size(200.0).show(ui, |ui| self.sections_panel(ui));
+            tool_rects.push((Some(toolwin::ToolWin::Sections), r.response.rect));
         }
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1353,28 +1356,38 @@ impl eframe::App for App {
             });
         });
         if self.tools.show_results {
-            egui::Panel::bottom("results").resizable(true).default_size(180.0).show(ui, |ui| self.results_panel(ui));
+            let r = egui::Panel::bottom("results").resizable(true).default_size(180.0).show(ui, |ui| self.results_panel(ui));
+            tool_rects.push((Some(toolwin::ToolWin::Results), r.response.rect));
         }
         if self.tools.show_inspector && !self.docs.is_empty() {
-            egui::Panel::right("inspector").resizable(true).default_size(380.0).min_size(260.0).max_size(700.0).show(ui, |ui| {
+            let r = egui::Panel::right("inspector").resizable(true).default_size(380.0).min_size(260.0).max_size(700.0).show(ui, |ui| {
                 ui.strong(t!("데이터 변환기", "Data inspector"));
                 self.inspector_panel(ui);
             });
+            tool_rects.push((Some(toolwin::ToolWin::Inspector), r.response.rect));
+        }
+        for (t, r) in &tool_rects {
+            toolwin::mark_active(ui, *r, self.tools.active_tool == *t);
         }
 
         let dialogs_open = self.goto.open || self.block.open || self.bpr.open || self.insert.open || self.fill.open || modal_open || self.tools.any_dialog_open();
         let mut actions = Vec::new();
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-            if let Some(acts) = self.compare_view(ui, !dialogs_open) {
+        let editor_keys = !dialogs_open && self.tools.active_tool.is_none();
+        let central = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            if let Some(acts) = self.compare_view(ui, editor_keys) {
                 actions = acts;
             } else if let Some(d) = self.docs.get_mut(self.active) {
-                actions = hexview::show(ui, d, &self.cfg.view, self.cfg.palette(), &self.table, !dialogs_open);
+                actions = hexview::show(ui, d, &self.cfg.view, self.cfg.palette(), &self.table, editor_keys);
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(t!("파일을 열거나 여기로 끌어다 놓으세요.  (Ctrl+O 열기, Ctrl+N 새로 만들기)", "Open a file or drop it here.  (Ctrl+O open, Ctrl+N new)"));
                 });
             }
         });
+        if !dialogs_open {
+            tool_rects.push((None, central.response.rect));
+            self.tool_window_clicks(&ctx, &tool_rects);
+        }
 
         for a in actions {
             match a {
@@ -1395,4 +1408,8 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+}
+
+fn clipboard_seq() -> u32 {
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }

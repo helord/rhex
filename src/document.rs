@@ -27,6 +27,10 @@ pub struct Document {
     pub readonly: bool,
     pub top_row: u64,
     pub scroll_accum: f32,
+    /// Horizontal scroll position of the hex view in pixels
+    pub scroll_x: f32,
+    /// Imported document: undefined gaps are folded (and folds that are no longer undefined are dropped)
+    pub fold_undefined: bool,
     pub bookmarks: [Option<u64>; 10],
     pub want_caret_visible: bool,
     /// 디스크·RAM 문서의 이름(\\.\PhysicalDrive1, 프로세스 이름 등). 파일이면 None.
@@ -51,6 +55,8 @@ impl Document {
             readonly: false,
             top_row: 0,
             scroll_accum: 0.0,
+            scroll_x: 0.0,
+            fold_undefined: false,
             bookmarks: [None; 10],
             want_caret_visible: false,
             device: None,
@@ -319,6 +325,29 @@ impl Document {
     }
 
     /// 범위를 같은 길이의 데이터로 덮어쓴다.
+    /// 큰 클립보드 데이터(임시 파일) 붙여넣기. 크기 고정이면 끝을 넘는 부분은 버린다.
+    pub fn paste_ext(&mut self, ext: &std::sync::Arc<crate::extfile::ExtFile>, overwrite: bool) {
+        let n = ext.len();
+        if !self.can_edit() || n == 0 {
+            return;
+        }
+        let overwrite = overwrite || self.fixed();
+        self.buf.begin_group();
+        if !overwrite {
+            self.delete_selection_inner();
+        }
+        let p = if overwrite { self.selection().map(|s| s.0).unwrap_or(self.caret) } else { self.caret };
+        let n = if self.fixed() { n.min(self.len().saturating_sub(p)) } else { n };
+        if n > 0 {
+            let del = if overwrite { n.min(self.len() - p) } else { 0 };
+            self.buf.replace_with_ext(p, del, ext, 0, n, self.caret, p + n);
+        }
+        self.buf.end_group();
+        if n > 0 {
+            self.select(p, p + n);
+        }
+    }
+
     pub fn overwrite_range(&mut self, start: u64, data: &[u8]) {
         if !self.can_edit() || data.is_empty() {
             return;
@@ -365,9 +394,17 @@ impl Document {
         if same && self.buf.is_in_place() {
             self.buf.source.release();
             let mut f = OpenOptions::new().write(true).open(path)?;
-            for (off, data) in self.buf.added_runs() {
+            let mut chunk = Vec::new();
+            for (off, len) in self.buf.changed_runs() {
                 f.seek(SeekFrom::Start(off))?;
-                f.write_all(data)?;
+                let mut pos = off;
+                while pos < off + len {
+                    let n = (off + len - pos).min(1 << 20) as usize;
+                    chunk.resize(n, 0);
+                    self.buf.read(pos, &mut chunk)?;
+                    f.write_all(&chunk)?;
+                    pos += n as u64;
+                }
             }
             f.flush()?;
             drop(f);
@@ -394,13 +431,22 @@ impl Document {
 
     /// 디스크·RAM 문서 저장: 바뀐 바이트만 원본에 직접 쓴다.
     pub fn save_device(&mut self) -> io::Result<()> {
-        let runs: Vec<(u64, Vec<u8>)> = self.buf.added_runs().into_iter().map(|(o, d)| (o, d.to_vec())).collect();
+        let runs = self.buf.changed_runs();
         self.buf.source.begin_write()?;
         let mut result = Ok(());
-        for (off, data) in &runs {
-            if let Err(e) = self.buf.source.write_at(*off, data) {
-                result = Err(io::Error::new(e.kind(), tf!("오프셋 {off:X}h에 쓰지 못했습니다: {e}", "Could not write at offset {off:X}h: {e}")));
-                break;
+        let mut chunk = Vec::new();
+        'runs: for (off, len) in runs {
+            let mut pos = off;
+            while pos < off + len {
+                let n = (off + len - pos).min(1 << 20) as usize;
+                chunk.resize(n, 0);
+                // 바뀐 구간은 원본을 읽지 않는다(add 버퍼·임시 파일)
+                let r = self.buf.read(pos, &mut chunk).and_then(|_| self.buf.source.write_at(pos, &chunk));
+                if let Err(e) = r {
+                    result = Err(io::Error::new(e.kind(), tf!("오프셋 {pos:X}h에 쓰지 못했습니다: {e}", "Could not write at offset {pos:X}h: {e}")));
+                    break 'runs;
+                }
+                pos += n as u64;
             }
         }
         self.buf.source.end_write();
@@ -437,6 +483,14 @@ impl Document {
 
     /// 원본을 다시 읽는다(편집 내용은 버림).
     pub fn reload(&mut self) {
+        if self.fold_undefined {
+            // 가져온 문서는 다시 읽을 원본이 없다: 빈틈만 다시 접는다
+            self.folds = self.undefined_ranges();
+            return;
+        }
+        if self.buf.source.path().is_none() && self.device.is_none() {
+            return;
+        }
         self.buf.source.invalidate();
         self.buf.reset_to_source();
         if self.device.is_some() {
@@ -444,6 +498,35 @@ impl Document {
         }
         self.caret = self.caret.min(self.len());
         self.anchor = None;
+    }
+}
+
+impl Document {
+    /// Undefined gaps (start, end), in order.
+    pub fn undefined_ranges(&self) -> Vec<(u64, u64)> {
+        let len = self.len();
+        let mut out = Vec::new();
+        let mut pos = 0;
+        for (a, b) in self.buf.defined_runs(0, len) {
+            if a > pos {
+                out.push((pos, a));
+            }
+            pos = b;
+        }
+        if pos < len {
+            out.push((pos, len));
+        }
+        out
+    }
+
+    /// Drop folds of an imported document whose range is no longer entirely undefined (after edits).
+    pub fn prune_undefined_folds(&mut self) {
+        if !self.fold_undefined || self.folds.is_empty() {
+            return;
+        }
+        let len = self.len();
+        let buf = &self.buf;
+        self.folds.retain(|&(s, e)| e <= len && buf.defined_runs(s, e).is_empty());
     }
 }
 
@@ -475,6 +558,44 @@ mod tests {
         let p = std::env::temp_dir().join(name);
         fs::write(&p, bytes).unwrap();
         (Document::open_file(&p).unwrap(), p)
+    }
+
+    #[test]
+    fn large_paste_from_temp_file_saves_in_place() {
+        let mut w = crate::extfile::ExtWriter::create().unwrap();
+        let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        w.write(&big).unwrap();
+        let ext = std::sync::Arc::new(w.finish().unwrap());
+        let (mut d, p) = doc_with(&vec![0xEEu8; 4_000_000], "rhex_t_ext.bin");
+        // 덮어쓰기 붙여넣기 → 제자리 저장 (바뀐 구간을 조각으로 나눠 쓴다)
+        d.caret = 500_000;
+        d.paste_ext(&ext, true);
+        assert_eq!(d.selection(), Some((500_000, 3_500_000)));
+        drop(ext);
+        d.save_to(&p.clone(), false).unwrap();
+        let out = fs::read(&p).unwrap();
+        assert_eq!(out.len(), 4_000_000);
+        assert!(out[..500_000].iter().all(|&b| b == 0xEE));
+        assert_eq!(&out[500_000..3_500_000], &big[..]);
+        assert!(out[3_500_000..].iter().all(|&b| b == 0xEE));
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn imported_gaps_fold_and_survive_refresh() {
+        let buf = PieceTable::from_segments(&[(0x100, b"ab".to_vec()), (0x400, b"cd".to_vec())]);
+        let mut d = Document::from_table(buf, "t".into());
+        d.fold_undefined = true;
+        d.folds = d.undefined_ranges();
+        assert_eq!(d.folds, vec![(0, 0x100), (0x102, 0x400)]);
+        // writing into a gap makes that fold stale
+        d.buf.replace(0x200, 1, b"x", 0, 0);
+        d.prune_undefined_folds();
+        assert_eq!(d.folds, vec![(0, 0x100)]);
+        // refresh has no file to read: data stays, gaps are folded again
+        d.reload();
+        assert_eq!(d.read_range(0x100, 0x102).unwrap(), b"ab");
+        assert_eq!(d.folds, vec![(0, 0x100), (0x102, 0x200), (0x201, 0x400)]);
     }
 
     #[test]

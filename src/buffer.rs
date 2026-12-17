@@ -1,8 +1,10 @@
 //! 피스 테이블: 원본은 그대로 두고 편집 내용만 기록한다.
 //! 수 GB 파일도 즉시 열 수 있고, 모든 편집은 되돌릴 수 있다.
 
+use crate::extfile::ExtFile;
 use crate::source::DataSource;
 use std::io;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -12,6 +14,8 @@ pub enum Kind {
     Add,
     /// 정의되지 않은 구간(가져온 Intel Hex·S-Record의 빈틈). 데이터 없이 길이만 있다.
     Undef,
+    /// 큰 클립보드 데이터의 임시 파일(ext[i])
+    Ext(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +43,8 @@ pub struct PieceTable {
     add: Vec<u8>,
     /// add 버퍼 앞부분 중 편집이 아닌 원래 내용(가져오기로 만든 데이터)의 길이
     base_add: u64,
+    /// Kind::Ext 피스가 가리키는 임시 파일들 (되돌리기 기록이 남아 있는 동안 유지)
+    ext: Vec<Arc<ExtFile>>,
     pieces: Vec<Piece>,
     starts: Vec<u64>,
     len: u64,
@@ -56,6 +62,7 @@ impl PieceTable {
             source,
             add: Vec::new(),
             base_add: 0,
+            ext: Vec::new(),
             pieces: Vec::new(),
             starts: Vec::new(),
             len: 0,
@@ -75,6 +82,7 @@ impl PieceTable {
         let n = self.source.len();
         self.add.clear();
         self.base_add = 0;
+        self.ext.clear();
         self.pieces.clear();
         if n > 0 {
             self.pieces.push(Piece { kind: Kind::Orig, start: 0, len: n });
@@ -91,6 +99,11 @@ impl PieceTable {
 
     pub fn pieces(&self) -> &[Piece] {
         &self.pieces
+    }
+
+    /// 내용이 바뀌면 달라지는 값(되돌리기 기록의 마지막 변경 번호).
+    pub fn version(&self) -> u64 {
+        self.state_id()
     }
 
     fn state_id(&self) -> u64 {
@@ -144,18 +157,32 @@ impl PieceTable {
 
     /// `offset` 위치의 `del_len`바이트를 `data`로 바꾼다. 삽입·삭제·덮어쓰기 모두 이것으로 처리.
     pub fn replace(&mut self, offset: u64, del_len: u64, data: &[u8], caret_before: u64, caret_after: u64) {
-        self.replace_impl(offset, del_len, data, 0, caret_before, caret_after);
+        self.replace_impl(offset, del_len, data, None, caret_before, caret_after);
     }
 
     /// `offset` 위치의 `del_len`바이트를 길이 `undef_len`의 정의되지 않은 구간으로 바꾼다.
     pub fn replace_with_undefined(&mut self, offset: u64, del_len: u64, undef_len: u64, caret_before: u64, caret_after: u64) {
-        self.replace_impl(offset, del_len, &[], undef_len, caret_before, caret_after);
+        let extra = (undef_len > 0).then_some(Piece { kind: Kind::Undef, start: 0, len: undef_len });
+        self.replace_impl(offset, del_len, &[], extra, caret_before, caret_after);
     }
 
-    fn replace_impl(&mut self, offset: u64, del_len: u64, data: &[u8], undef_len: u64, caret_before: u64, caret_after: u64) {
+    /// `offset` 위치의 `del_len`바이트를 임시 파일 `ext`의 [from, from+len) 내용으로 바꾼다.
+    pub fn replace_with_ext(&mut self, offset: u64, del_len: u64, ext: &Arc<ExtFile>, from: u64, len: u64, caret_before: u64, caret_after: u64) {
+        let i = match self.ext.iter().position(|e| Arc::ptr_eq(e, ext)) {
+            Some(i) => i,
+            None => {
+                self.ext.push(ext.clone());
+                self.ext.len() - 1
+            }
+        };
+        let extra = (len > 0).then_some(Piece { kind: Kind::Ext(i as u32), start: from, len });
+        self.replace_impl(offset, del_len, &[], extra, caret_before, caret_after);
+    }
+
+    fn replace_impl(&mut self, offset: u64, del_len: u64, data: &[u8], extra: Option<Piece>, caret_before: u64, caret_after: u64) {
         assert!(offset <= self.len);
         let del_len = del_len.min(self.len - offset);
-        if del_len == 0 && data.is_empty() && undef_len == 0 {
+        if del_len == 0 && data.is_empty() && extra.is_none() {
             return;
         }
         let end = offset + del_len;
@@ -203,8 +230,8 @@ impl PieceTable {
                 _ => new.push(piece),
             }
         }
-        if undef_len > 0 {
-            new.push(Piece { kind: Kind::Undef, start: 0, len: undef_len });
+        if let Some(p) = extra {
+            new.push(p);
         }
         if a < b {
             let p = self.pieces[b - 1];
@@ -341,6 +368,7 @@ impl PieceTable {
                     }
                 }
                 Kind::Undef => buf[done..done + n].fill(0),
+                Kind::Ext(e) => self.ext[e as usize].read_at(p.start + within, &mut buf[done..done + n])?,
             }
             done += n;
             i += 1;
@@ -369,6 +397,7 @@ impl PieceTable {
             let s = self.starts[i];
             let changed = match p.kind {
                 Kind::Add => p.start + p.len > self.base_add,
+                Kind::Ext(_) => true,
                 // 원본 바이트라도 위치가 밀렸으면 "변경됨"이 아니다(HxD도 내용 기준이 아닌 편집 기준).
                 Kind::Orig | Kind::Undef => false,
             };
@@ -390,7 +419,7 @@ impl PieceTable {
                 .pieces
                 .iter()
                 .zip(&self.starts)
-                .all(|(p, &s)| p.kind == Kind::Add || (p.kind == Kind::Orig && p.start == s))
+                .all(|(p, &s)| matches!(p.kind, Kind::Add | Kind::Ext(_)) || (p.kind == Kind::Orig && p.start == s))
     }
 
     /// `offset`부터 `out.len()`바이트 중 원본에서 읽을 수 없는 바이트(`??`로 표시).
@@ -501,14 +530,18 @@ impl PieceTable {
         t
     }
 
-    /// 제자리 저장에 쓸 (논리 오프셋, add 버퍼 내용) 목록.
-    pub fn added_runs(&self) -> Vec<(u64, &[u8])> {
-        self.pieces
-            .iter()
-            .zip(&self.starts)
-            .filter(|(p, _)| p.kind == Kind::Add)
-            .map(|(p, &s)| (s, &self.add[p.start as usize..(p.start + p.len) as usize]))
-            .collect()
+    /// 제자리 저장에 쓸, 원본이 아닌 바이트 구간들 (논리 오프셋, 길이). 내용은 `read`로 읽는다.
+    pub fn changed_runs(&self) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (p, &s) in self.pieces.iter().zip(&self.starts) {
+            if matches!(p.kind, Kind::Add | Kind::Ext(_)) {
+                match out.last_mut() {
+                    Some(l) if l.0 + l.1 == s => l.1 += p.len,
+                    _ => out.push((s, p.len)),
+                }
+            }
+        }
+        out
     }
 }
 
@@ -645,6 +678,30 @@ mod tests {
         assert_eq!(t.len(), 12);
         assert_eq!(t.defined_runs(0, 12), vec![(5, 7), (11, 12)]);
         assert!(!t.is_in_place());
+    }
+
+    #[test]
+    fn ext_pieces_read_save_and_undo() {
+        let mut w = crate::extfile::ExtWriter::create().unwrap();
+        w.write(b"0123456789").unwrap();
+        let ext = Arc::new(w.finish().unwrap());
+        let mut t = table(b"abcdef");
+        t.replace_with_ext(2, 1, &ext, 3, 4, 0, 0); // c -> 3456
+        assert_eq!(all(&mut t), b"ab3456def");
+        assert!(!t.is_in_place());
+        let mut m = [false; 9];
+        t.modified_mask(0, &mut m);
+        assert_eq!(m, [false, false, true, true, true, true, false, false, false]);
+        t.undo();
+        assert_eq!(all(&mut t), b"abcdef");
+        // 덮어쓰기만 하면 제자리 저장 가능, 바뀐 구간은 하나로 합쳐진다
+        t.replace_with_ext(1, 2, &ext, 0, 2, 0, 0);
+        t.replace(3, 1, b"Z", 0, 0);
+        assert_eq!(all(&mut t), b"a01Zef");
+        assert!(t.is_in_place());
+        assert_eq!(t.changed_runs(), vec![(1, 3)]);
+        drop(ext); // 테이블이 아직 참조를 갖고 있다
+        assert_eq!(all(&mut t), b"a01Zef");
     }
 
     #[test]

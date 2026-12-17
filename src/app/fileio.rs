@@ -89,6 +89,8 @@ impl App {
                 let buf = crate::buffer::PieceTable::from_segments(&segs);
                 let title = format!("{} ({})", p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), fmt.label());
                 let mut d = Document::from_table(buf, title);
+                d.fold_undefined = true;
+                d.folds = d.undefined_ranges();
                 d.set_caret(segs[0].0, false);
                 self.docs.push(d);
                 self.active = self.docs.len() - 1;

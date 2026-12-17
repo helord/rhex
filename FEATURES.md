@@ -13,7 +13,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - Phase 2 – find & replace, data inspector, checksums, statistics, file compare: done
 - Phase 3 – import/export, copy as code, printing, file split/concatenate/shred: done
 - Phase 4 – disk editor, disk images, disk cloning, RAM (process memory) editor: done (disk writes verified on a temporary VHD)
-- Phase 5 – English UI, options dialog, filtered-text handling, remaining editor behaviors: in progress
+- Phase 5 – English UI, options dialog, filtered-text handling, remaining editor behaviors: done
 
 ## A. Core hex editor
 
@@ -27,9 +27,9 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - [x] Alternating hex column colors (configurable in Options → Format)
 - [x] Ghost caret in the inactive column
 - [x] Mouse, Shift and keyboard selection, select all (Ctrl+A)
-- [~] Undefined sections (from Intel Hex / S-Record gaps): shown, deleted, overwritten, with undo  (not auto-folded yet; saved as zeros)
+- [x] Undefined sections (from Intel Hex / S-Record gaps): shown, auto-folded, deleted, overwritten, with undo; Refresh keeps the imported data  (saved to binary as zeros)
 - [x] Unreadable bytes shown as `??`
-- [ ] Horizontal mouse wheel and touch pan scrolling
+- [x] Horizontal scrolling: horizontal scrollbar when rows are wider than the window, horizontal wheel / Shift+wheel / touchpad pan, caret kept in view
 - [x] Fast, flicker-free drawing
 - [x] Bookmarks: Ctrl+Shift+0…9 to set, Ctrl+0…9 to jump
 
@@ -57,8 +57,9 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - [x] Copy current offset
 - [x] Select block (Ctrl+E): start + end or length, hex/dec/oct
 - [x] Insert bytes: count + fill pattern
-- [~] Fill selection: hex pattern or random bytes in a range  (the "write directly, no undo" option is not done yet)
-- [ ] Internal clipboard without the 4 GB limit
+- [x] Fill selection: list of passes (hex pattern or random bytes in a range), DoD and zero-byte presets, "write directly" that writes every pass straight to the file / disk / memory with a flush after each pass (no size limit, no undo)
+- [x] Large copy and paste without a size limit: selections over 16 MB are copied to a temporary file in the background and pasted by reference, so gigabytes need no RAM (the file deletes itself, even after a crash)
+- [x] Idle file handles are closed after a few seconds, so other programs can change or delete the file
 
 ## D. Search menu
 
@@ -81,7 +82,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - [x] Offset base: hex / dec / oct
 - [x] Refresh (F5)
 - [x] Tool panels: data inspector, checksums, search results, memory sections
-- [ ] Cycle tool windows (Alt+F7 / Alt+Shift+F7)
+- [x] Cycle tool windows (Alt+F7 / Alt+Shift+F7): data inspector, results and memory sections get the keyboard (arrows, Enter to edit / jump, Esc back to the editor)
 - [ ] Toolbar customization
 
 ## F. Export formats
@@ -111,7 +112,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - [x] Integers as hex (signed hex supported)
 - [x] Pointer links: "go to" next to integer rows (signed = relative, unsigned = absolute)
 - [x] Array navigation: first / previous / next / last element
-- [ ] Settings: choose, reorder and rename types
+- [x] Settings: choose, reorder and rename types
 - [ ] Plugin DLL interface
 
 ## I. Disk editor

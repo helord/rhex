@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub trait DataSource {
@@ -15,6 +15,8 @@ pub trait DataSource {
     }
     /// 열린 핸들을 닫아서 다른 프로그램이 파일을 쓸 수 있게 한다.
     fn release(&mut self) {}
+    /// 한동안 쓰지 않은 핸들을 닫는다(파일 소스만; 다시 읽을 때 저절로 열린다).
+    fn release_idle(&mut self, _after: std::time::Duration) {}
     /// 캐시를 비운다(원본이 바깥에서 바뀌었거나 저장 직후).
     fn invalidate(&mut self) {}
 
@@ -41,6 +43,10 @@ pub trait DataSource {
         Ok(())
     }
     fn end_write(&mut self) {}
+    /// 지금까지 쓴 내용을 저장 장치까지 내려보낸다.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// 기본적으로 읽기 전용으로 열어야 하는지(디스크 설정).
     fn read_only(&self) -> bool {
         false
@@ -75,6 +81,9 @@ pub struct FileSource {
     path: PathBuf,
     len: u64,
     file: Option<File>,
+    /// 직접 쓰기(바로 쓰기 채우기) 중에만 열리는 쓰기 핸들
+    writer: Option<File>,
+    last_use: std::time::Instant,
     cache: HashMap<u64, (Box<[u8]>, u64)>,
     tick: u64,
     /// 디스크 이미지로 열었을 때의 섹터 크기
@@ -89,6 +98,8 @@ impl FileSource {
             path: path.to_path_buf(),
             len,
             file: Some(file),
+            writer: None,
+            last_use: std::time::Instant::now(),
             cache: HashMap::new(),
             tick: 0,
             sector: None,
@@ -103,6 +114,7 @@ impl FileSource {
     }
 
     fn handle(&mut self) -> io::Result<&mut File> {
+        self.last_use = std::time::Instant::now();
         if self.file.is_none() {
             self.file = Some(File::open(&self.path)?);
         }
@@ -174,8 +186,46 @@ impl DataSource for FileSource {
         self.file = None;
     }
 
+    fn release_idle(&mut self, after: std::time::Duration) {
+        if self.file.is_some() && self.last_use.elapsed() >= after {
+            self.file = None;
+        }
+    }
+
     fn sector_size(&self) -> Option<u32> {
         self.sector
+    }
+
+    fn begin_write(&mut self) -> io::Result<()> {
+        self.writer = Some(std::fs::OpenOptions::new().write(true).open(&self.path)?);
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if offset + data.len() as u64 > self.len {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, t!("파일 끝을 넘어서 쓸 수 없습니다.", "Cannot write past the end of the file.")));
+        }
+        let w = self.writer.as_mut().ok_or_else(|| io::Error::other("begin_write was not called"))?;
+        w.seek(SeekFrom::Start(offset))?;
+        w.write_all(data)?;
+        // 캐시된 페이지는 더 이상 맞지 않는다
+        let (first, last) = (offset / PAGE, (offset + data.len() as u64).saturating_sub(1) / PAGE);
+        self.cache.retain(|k, _| *k < first || *k > last);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.writer.as_mut() {
+            Some(w) => w.sync_data(),
+            None => Ok(()),
+        }
+    }
+
+    fn end_write(&mut self) {
+        if let Some(w) = self.writer.take() {
+            let _ = w.sync_data();
+        }
+        self.cache.clear();
     }
 
     fn invalidate(&mut self) {

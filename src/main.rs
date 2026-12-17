@@ -10,7 +10,9 @@ mod disk;
 mod document;
 mod encoding;
 mod export;
+mod extfile;
 mod fileops;
+mod fill;
 mod print;
 mod ram;
 mod hexview;
@@ -59,6 +61,7 @@ pub fn setup_fonts(ctx: &egui::Context, editor_font: &str) {
 
 fn main() -> eframe::Result {
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    extfile::cleanup_stale();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 700.0]).with_drag_and_drop(true),
         ..Default::default()

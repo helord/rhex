@@ -110,6 +110,20 @@ pub enum Job {
     Export(Box<super::fileio::ExportJob>),
     FileOp(Box<crate::fileops::FileOp>),
     Clone(Box<crate::disk::CloneJob>),
+    DirectFill(Box<crate::fill::DirectFill>),
+    ClipCopy(Box<ClipCopy>),
+}
+
+/// Copies a large selection into a temporary file (internal clipboard).
+pub struct ClipCopy {
+    pub doc: usize,
+    pub start: u64,
+    pub pos: u64,
+    pub end: u64,
+    /// Document version when the copy started; an edit meanwhile cancels the copy
+    pub version: u64,
+    pub writer: crate::extfile::ExtWriter,
+    pub cut: bool,
 }
 
 pub struct Tools {
@@ -133,6 +147,11 @@ pub struct Tools {
     pub io: super::fileio::FileIoUi,
     pub dev: super::devices::DevicesUi,
     pub opts: super::options::OptionsUi,
+    /// Tool window that has the keyboard (Alt+F7); None = the editor
+    pub active_tool: Option<super::toolwin::ToolWin>,
+    pub results_sel: Option<usize>,
+    pub results_scroll: bool,
+    pub insp_edit_request: bool,
 }
 
 impl Default for Tools {
@@ -158,6 +177,10 @@ impl Default for Tools {
             io: Default::default(),
             dev: Default::default(),
             opts: Default::default(),
+            active_tool: None,
+            results_sel: None,
+            results_scroll: false,
+            insp_edit_request: false,
         }
     }
 }
@@ -465,6 +488,54 @@ impl App {
                         true
                     }
                 },
+                Job::DirectFill(j) => match self.docs.get_mut(j.doc) {
+                    Some(d) => match j.step(&mut *d.buf.source, 16 << 20) {
+                        Ok(true) => {
+                            d.buf.source.invalidate();
+                            d.buf.reset_to_source();
+                            let n = j.passes();
+                            let pw = if n == 1 { "pass" } else { "passes" };
+                            self.status = tf!("패스 {n}개를 곧바로 썼습니다.", "Wrote {n} {pw} directly.");
+                            true
+                        }
+                        Ok(false) => false,
+                        Err(e) => {
+                            d.buf.source.invalidate();
+                            d.buf.reset_to_source();
+                            self.message = Some(tf!("바로 쓰기 실패: {e}", "Direct write failed: {e}"));
+                            true
+                        }
+                    },
+                    None => true,
+                },
+                Job::ClipCopy(j) => match self.docs.get_mut(j.doc) {
+                    Some(d) if d.buf.version() == j.version => {
+                        let n = (8u64 << 20).min(j.end - j.pos);
+                        let r = d.buf.read_vec(j.pos, n).and_then(|data| {
+                            j.writer.write(&data)?;
+                            Ok(data.len() as u64)
+                        });
+                        match r {
+                            Ok(got) if got > 0 => {
+                                j.pos += got;
+                                j.pos >= j.end
+                            }
+                            Ok(_) => true,
+                            Err(e) => {
+                                self.message = Some(tf!("복사 실패: {e}", "Copy failed: {e}"));
+                                j.pos = 0;
+                                j.end = 1;
+                                true
+                            }
+                        }
+                    }
+                    _ => {
+                        self.message = Some(t!("복사하는 동안 문서가 바뀌어 복사를 취소했습니다.", "The document changed during the copy, so the copy was cancelled.").into());
+                        j.pos = 0;
+                        j.end = 1;
+                        true
+                    }
+                },
                 Job::FileOp(op) => match op.step(8 << 20) {
                     Ok(Some(msg)) => {
                         self.finish_fileop(op, msg);
@@ -630,7 +701,26 @@ impl App {
                 self.tools.stats.counts = Some(counts);
                 self.tools.stats.total = end - start;
             }
-            Job::Export(_) | Job::FileOp(_) | Job::Clone(_) => {}
+            Job::ClipCopy(j) => {
+                // pos < end: 실패 또는 취소
+                if j.pos >= j.end && j.end > j.start {
+                    let j = *j;
+                    match j.writer.finish() {
+                        Ok(ext) => {
+                            self.set_clip_ext(ext);
+                            self.status = tf!("{} 바이트를 복사했습니다.", "Copied {} bytes.", j.end - j.start);
+                            if j.cut {
+                                if let Some(d) = self.docs.get_mut(j.doc) {
+                                    d.select(j.start, j.end);
+                                    d.delete_selection();
+                                }
+                            }
+                        }
+                        Err(e) => self.message = Some(tf!("복사 실패: {e}", "Copy failed: {e}")),
+                    }
+                }
+            }
+            Job::Export(_) | Job::FileOp(_) | Job::Clone(_) | Job::DirectFill(_) => {}
             Job::Compare { pos, start, a, forward, .. } => {
                 if pos == u64::MAX {
                     // 차이 없음: 캐럿을 마지막으로 비교한 위치로
@@ -716,6 +806,10 @@ impl App {
                     let ty = item.ty;
                     let sel = t.insp_sel == Some(ty);
                     let name_r = ui.selectable_label(sel, item.label());
+                    if sel && std::mem::take(&mut t.insp_edit_request) && !ty.read_only() && d.can_edit() {
+                        let v = inspector::decode(ty, &bytes, t.insp, &self.table, caret).unwrap_or_default();
+                        t.insp_edit = Some((ty, v));
+                    }
                     if name_r.clicked() {
                         t.insp_sel = Some(ty);
                     }
@@ -925,8 +1019,14 @@ impl App {
                         let hex: String = preview.iter().map(|b| format!("{b:02X} ")).collect();
                         let txt: String = preview.iter().map(|&b| self.table.display(b)).collect();
                         let label = format!("{:016X}   {:<48} {}", off, hex, txt);
-                        if ui.selectable_label(false, RichText::new(label).monospace()).clicked() {
+                        let is_sel = self.tools.results_sel == Some(i);
+                        let r = ui.selectable_label(is_sel, RichText::new(label).monospace());
+                        if is_sel && std::mem::take(&mut self.tools.results_scroll) {
+                            r.scroll_to_me(None);
+                        }
+                        if r.clicked() {
                             clicked = Some((off, l));
+                            self.tools.results_sel = Some(i);
                         }
                     }
                 });
@@ -1439,11 +1539,25 @@ impl App {
             Job::Export(j) => (if j.out.is_some() { t!("내보내는 중", "Exporting") } else { t!("복사하는 중", "Copying") }, j.exp.progress()),
             Job::FileOp(op) => (op.label(), op.progress()),
             Job::Clone(j) => (t!("디스크 복제 중", "Cloning disk"), j.progress()),
+            Job::DirectFill(j) => (t!("바로 쓰는 중", "Writing directly"), j.progress()),
+            Job::ClipCopy(j) => (t!("복사하는 중", "Copying"), (j.pos - j.start.min(j.pos)) as f32 / (j.end - j.start).max(1) as f32),
         };
         ui.separator();
         ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).desired_width(160.0).text(label));
         if ui.small_button(t!("취소", "Cancel")).clicked() {
-            self.tools.job = None;
+            self.cancel_job();
+        }
+    }
+
+    /// Stops the running job. A direct fill that stops half way still reloads the written data.
+    pub(super) fn cancel_job(&mut self) {
+        if let Some(Job::DirectFill(j)) = self.tools.job.take() {
+            if let Some(d) = self.docs.get_mut(j.doc) {
+                d.buf.source.end_write();
+                d.buf.source.invalidate();
+                d.buf.reset_to_source();
+            }
+            self.status = t!("바로 쓰기를 중간에 멈췄습니다. 이미 쓴 패스는 되돌릴 수 없습니다.", "Direct write stopped part way. Passes already written cannot be undone.").into();
         }
     }
 }
