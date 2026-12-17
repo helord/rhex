@@ -89,14 +89,14 @@ impl Algo {
             Algo::Sum16 => "Checksum-16".into(),
             Algo::Sum32 => "Checksum-32".into(),
             Algo::Sum64 => "Checksum-64".into(),
-            Algo::CustomSum(c) => format!("사용자 설정 체크섬 ({}비트, 단위 {}비트, {})", c.result_bits, c.addend_bits, if c.big_endian { "빅 엔디언" } else { "리틀 엔디언" }),
+            Algo::CustomSum(c) => tf!("사용자 설정 체크섬 ({}비트, 단위 {}비트, {})", "Custom checksum ({}-bit, {}-bit words, {})", c.result_bits, c.addend_bits, if c.big_endian { t!("빅 엔디언", "Big endian") } else { t!("리틀 엔디언", "Little endian") }),
             Algo::Crc16 => "CRC-16".into(),
             Algo::Crc16CcittFalse => "CRC-16/CCITT-FALSE".into(),
             Algo::Crc32 => "CRC-32".into(),
             Algo::Crc32C => "CRC-32C".into(),
-            Algo::CustomCrc(p) => format!(
-                "사용자 설정 CRC (폭 {}, 다항식 {:X}, 초기값 {:X}, XOR {:X}, 반사 {}/{})",
-                p.width, p.poly, p.init, p.xor_out, if p.refin { "예" } else { "아니요" }, if p.refout { "예" } else { "아니요" }
+            Algo::CustomCrc(p) => tf!(
+                "사용자 설정 CRC (폭 {}, 다항식 {:X}, 초기값 {:X}, XOR {:X}, 반사 {}/{})", "Custom CRC (width {}, poly {:X}, init {:X}, XOR {:X}, reflect {}/{})",
+                p.width, p.poly, p.init, p.xor_out, if p.refin { t!("예", "Yes") } else { t!("아니요", "No") }, if p.refout { t!("예", "Yes") } else { t!("아니요", "No") }
             ),
             Algo::Sha1 => "SHA-1".into(),
             Algo::Sha256 => "SHA-256".into(),
@@ -110,8 +110,8 @@ impl Algo {
 
     pub fn short_name(&self) -> &'static str {
         match self {
-            Algo::CustomSum(_) => "사용자 설정 체크섬",
-            Algo::CustomCrc(_) => "사용자 설정 CRC",
+            Algo::CustomSum(_) => t!("사용자 설정 체크섬", "Custom checksum"),
+            Algo::CustomCrc(_) => t!("사용자 설정 CRC", "Custom CRC"),
             Algo::Sum8 => "Checksum-8",
             Algo::Sum16 => "Checksum-16",
             Algo::Sum32 => "Checksum-32",

@@ -60,7 +60,7 @@ impl Document {
     }
 
     pub fn new_untitled(n: usize) -> Self {
-        let mut d = Self::with_source(Box::new(EmptySource), None, format!("제목 없음 {n}"));
+        let mut d = Self::with_source(Box::new(EmptySource), None, tf!("제목 없음 {n}", "Untitled {n}"));
         // 빈 파일은 덮어쓰기 모드로 칠 곳이 없으므로 삽입 모드로 시작
         d.insert_mode = true;
         d
@@ -399,7 +399,7 @@ impl Document {
         let mut result = Ok(());
         for (off, data) in &runs {
             if let Err(e) = self.buf.source.write_at(*off, data) {
-                result = Err(io::Error::new(e.kind(), format!("오프셋 {off:X}h에 쓰지 못했습니다: {e}")));
+                result = Err(io::Error::new(e.kind(), tf!("오프셋 {off:X}h에 쓰지 못했습니다: {e}", "Could not write at offset {off:X}h: {e}")));
                 break;
             }
         }

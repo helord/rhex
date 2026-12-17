@@ -357,18 +357,18 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, table: &CharTa
                 ui.close();
             }
         };
-        item(ui, has_sel && !ro, "잘라내기", "Ctrl+X", MenuCmd::Cut);
-        item(ui, has_sel, "복사", "Ctrl+C", MenuCmd::Copy);
-        item(ui, !ro, "붙여넣기 삽입", "Ctrl+V", MenuCmd::PasteInsert);
-        item(ui, !ro, "붙여넣기 덮어쓰기", "Ctrl+B", MenuCmd::PasteOverwrite);
-        item(ui, !ro, "삭제", "Del", MenuCmd::Delete);
+        item(ui, has_sel && !ro, t!("잘라내기", "Cut"), "Ctrl+X", MenuCmd::Cut);
+        item(ui, has_sel, t!("복사", "Copy"), "Ctrl+C", MenuCmd::Copy);
+        item(ui, !ro, t!("붙여넣기 삽입", "Paste insert"), "Ctrl+V", MenuCmd::PasteInsert);
+        item(ui, !ro, t!("붙여넣기 덮어쓰기", "Paste overwrite"), "Ctrl+B", MenuCmd::PasteOverwrite);
+        item(ui, !ro, t!("삭제", "Delete"), "Del", MenuCmd::Delete);
         ui.separator();
-        item(ui, true, "전체 선택", "Ctrl+A", MenuCmd::SelectAll);
-        item(ui, true, "블록 선택...", "Ctrl+E", MenuCmd::SelectBlock);
+        item(ui, true, t!("전체 선택", "Select all"), "Ctrl+A", MenuCmd::SelectAll);
+        item(ui, true, t!("블록 선택...", "Select block..."), "Ctrl+E", MenuCmd::SelectBlock);
         ui.separator();
-        item(ui, !ro, "바이트 삽입...", "", MenuCmd::InsertBytes);
-        item(ui, has_sel && !ro, "선택 영역 채우기...", "", MenuCmd::FillSelection);
-        item(ui, true, "현재 오프셋 복사", "", MenuCmd::CopyOffset);
+        item(ui, !ro, t!("바이트 삽입...", "Insert bytes..."), "", MenuCmd::InsertBytes);
+        item(ui, has_sel && !ro, t!("선택 영역 채우기...", "Fill selection..."), "", MenuCmd::FillSelection);
+        item(ui, true, t!("현재 오프셋 복사", "Copy offset"), "", MenuCmd::CopyOffset);
     });
 
     // ── 키보드
@@ -636,8 +636,8 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                 let (s, e) = lay.map.range(fi);
                 let band = Rect::from_min_max(Pos2::new(area.min.x, y + 1.0), Pos2::new(area.max.x, y + lay.rh - 1.0));
                 painter.rect_filled(band, CornerRadius::ZERO, undef_bg);
-                let label = format!(
-                    "▸ {} - {} 접힘 ({} 바이트)  클릭하면 펼칩니다",
+                let label = tf!(
+                    "▸ {} - {} 접힘 ({} 바이트)  클릭하면 펼칩니다", "▸ {} - {} folded ({} bytes)  click to expand",
                     view.offset_base.format(s, lay.off_digits),
                     view.offset_base.format(e - 1, lay.off_digits),
                     e - s

@@ -32,12 +32,12 @@ impl IntWidth {
     pub const ALL: [IntWidth; 6] = [IntWidth::W8, IntWidth::W16, IntWidth::W24, IntWidth::W32, IntWidth::W64, IntWidth::Any];
     pub fn label(self) -> &'static str {
         match self {
-            IntWidth::W8 => "8비트",
-            IntWidth::W16 => "16비트",
-            IntWidth::W24 => "24비트",
-            IntWidth::W32 => "32비트",
-            IntWidth::W64 => "64비트",
-            IntWidth::Any => "모두",
+            IntWidth::W8 => t!("8비트", "8-bit"),
+            IntWidth::W16 => t!("16비트", "16-bit"),
+            IntWidth::W24 => t!("24비트", "24-bit"),
+            IntWidth::W32 => t!("32비트", "32-bit"),
+            IntWidth::W64 => t!("64비트", "64-bit"),
+            IntWidth::Any => t!("모두", "All"),
         }
     }
     fn bytes(self) -> Option<usize> {
@@ -64,10 +64,10 @@ impl FloatType {
     pub const ALL: [FloatType; 4] = [FloatType::Single, FloatType::Double, FloatType::Real48, FloatType::Extended];
     pub fn label(self) -> &'static str {
         match self {
-            FloatType::Single => "Single (float32), 4바이트",
-            FloatType::Double => "Double (float64), 8바이트",
-            FloatType::Real48 => "Real, 6바이트",
-            FloatType::Extended => "Extended (float80), 10바이트",
+            FloatType::Single => t!("Single (float32), 4바이트", "Single (float32), 4 bytes"),
+            FloatType::Double => t!("Double (float64), 8바이트", "Double (float64), 8 bytes"),
+            FloatType::Real48 => t!("Real, 6바이트", "Real, 6 bytes"),
+            FloatType::Extended => t!("Extended (float80), 10바이트", "Extended (float80), 10 bytes"),
         }
     }
 }
@@ -144,7 +144,7 @@ pub fn parse_int(s: &str) -> Result<i128, String> {
     } else {
         body.parse::<i128>()
     }
-    .map_err(|_| "올바른 정수가 아닙니다.".to_string())?;
+    .map_err(|_| t!("올바른 정수가 아닙니다.", "Not a valid integer.").to_string())?;
     Ok(if neg { -v } else { v })
 }
 
@@ -246,7 +246,7 @@ fn float_bytes(v: f64, t: FloatType, big_endian: bool) -> Result<Vec<u8>, String
     let mut b = match t {
         FloatType::Single => (v as f32).to_le_bytes().to_vec(),
         FloatType::Double => v.to_le_bytes().to_vec(),
-        FloatType::Real48 => f64_to_real48(v).ok_or("Real48 범위를 벗어났습니다.")?.to_vec(),
+        FloatType::Real48 => f64_to_real48(v).ok_or(t!("Real48 범위를 벗어났습니다.", "Out of Real48 range."))?.to_vec(),
         FloatType::Extended => f64_to_ext80(v).to_vec(),
     };
     if big_endian {
@@ -264,7 +264,7 @@ fn text_bytes(s: &str, p: &Params, table: &CharTable, enc: Encoding) -> Result<V
                 table
                     .encode(c)
                     .or_else(|| (enc != Encoding::Ebcdic && (c as u32) < 0x80).then_some(c as u8))
-                    .ok_or_else(|| format!("'{c}' 문자는 선택한 인코딩으로 나타낼 수 없습니다."))
+                    .ok_or_else(|| tf!("'{c}' 문자는 선택한 인코딩으로 나타낼 수 없습니다.", "The character '{c}' cannot be represented in the selected encoding."))
             })
             .collect(),
     }
@@ -273,12 +273,12 @@ fn text_bytes(s: &str, p: &Params, table: &CharTable, enc: Encoding) -> Result<V
 /// 검색어를 패턴(여러 개일 수 있음)으로.
 pub fn build_patterns(input: &str, p: &Params, table: &CharTable, enc: Encoding) -> Result<Vec<Pattern>, String> {
     if input.is_empty() {
-        return Err("검색할 내용을 입력하세요.".into());
+        return Err(t!("검색할 내용을 입력하세요.", "Enter something to search for.").into());
     }
     match p.kind {
         Kind::Hex => crate::document::parse_hex(input)
             .map(|b| vec![Pattern::exact(&b)])
-            .ok_or_else(|| "올바른 16진수가 아닙니다 (짝수 개의 16진 숫자).".into()),
+            .ok_or_else(|| t!("올바른 16진수가 아닙니다 (짝수 개의 16진 숫자).", "Not valid hex (an even number of hex digits).").into()),
         Kind::Text => {
             let bytes = text_bytes(input, p, table, enc)?;
             let mut pat = Pattern::exact(&bytes);
@@ -320,19 +320,19 @@ pub fn build_patterns(input: &str, p: &Params, table: &CharTable, enc: Encoding)
             match p.int_width.bytes() {
                 Some(n) => encode_int(v, n, p.big_endian)
                     .map(|b| vec![Pattern::exact(&b)])
-                    .ok_or_else(|| format!("값이 {} 범위를 벗어났습니다.", p.int_width.label())),
+                    .ok_or_else(|| tf!("값이 {} 범위를 벗어났습니다.", "The value is out of {} range.", p.int_width.label())),
                 None => {
                     let pats: Vec<Pattern> = [1, 2, 3, 4, 8]
                         .iter()
                         .filter_map(|&n| encode_int(v, n, p.big_endian))
                         .map(|b| Pattern::exact(&b))
                         .collect();
-                    if pats.is_empty() { Err("값이 64비트 범위를 벗어났습니다.".into()) } else { Ok(pats) }
+                    if pats.is_empty() { Err(t!("값이 64비트 범위를 벗어났습니다.", "The value is out of 64-bit range.").into()) } else { Ok(pats) }
                 }
             }
         }
         Kind::Float => {
-            let v: f64 = input.trim().replace(',', ".").parse().map_err(|_| "올바른 실수가 아닙니다.".to_string())?;
+            let v: f64 = input.trim().replace(',', ".").parse().map_err(|_| t!("올바른 실수가 아닙니다.", "Not a valid number.").to_string())?;
             Ok(vec![Pattern::exact(&float_bytes(v, p.float_type, p.big_endian)?)])
         }
     }
@@ -345,16 +345,16 @@ pub fn build_replacement(input: &str, p: &Params, table: &CharTable, enc: Encodi
             if input.trim().is_empty() {
                 return Ok(Vec::new());
             }
-            crate::document::parse_hex(input).ok_or_else(|| "바꿀 값이 올바른 16진수가 아닙니다.".into())
+            crate::document::parse_hex(input).ok_or_else(|| t!("바꿀 값이 올바른 16진수가 아닙니다.", "The replacement is not valid hex.").into())
         }
         Kind::Text => text_bytes(input, p, table, enc),
         Kind::Int => {
             let v = parse_int(input)?;
             let n = p.int_width.bytes().unwrap_or(found_len);
-            encode_int(v, n, p.big_endian).ok_or_else(|| "바꿀 값이 범위를 벗어났습니다.".into())
+            encode_int(v, n, p.big_endian).ok_or_else(|| t!("바꿀 값이 범위를 벗어났습니다.", "The replacement is out of range.").into())
         }
         Kind::Float => {
-            let v: f64 = input.trim().replace(',', ".").parse().map_err(|_| "올바른 실수가 아닙니다.".to_string())?;
+            let v: f64 = input.trim().replace(',', ".").parse().map_err(|_| t!("올바른 실수가 아닙니다.", "Not a valid number.").to_string())?;
             float_bytes(v, p.float_type, p.big_endian)
         }
     }

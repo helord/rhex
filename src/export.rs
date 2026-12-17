@@ -42,32 +42,32 @@ impl Format {
             Format::Java => "Java",
             Format::VbNet => "Visual Basic .NET",
             Format::PureBasic => "PureBasic",
-            Format::Editor => "편집기 화면",
+            Format::Editor => t!("편집기 화면", "Editor view"),
             Format::Html => "HTML",
             Format::Rtf => "Richtext",
             Format::Tex => "TeX",
             Format::S19 => "Motorola S19-Records",
             Format::S28 => "Motorola S28-Records",
             Format::S37 => "Motorola S37-Records",
-            Format::IHex16 => "16비트 Intel Hex",
-            Format::IHex20 => "20비트 Intel Hex",
-            Format::IHex32 => "32비트 Intel Hex",
-            Format::Raw => "RAW 데이터",
-            Format::HexValues => "16진 값",
-            Format::Text => "디코딩된 텍스트",
+            Format::IHex16 => t!("16비트 Intel Hex", "Intel Hex 16-bit"),
+            Format::IHex20 => t!("20비트 Intel Hex", "Intel Hex 20-bit"),
+            Format::IHex32 => t!("32비트 Intel Hex", "Intel Hex 32-bit"),
+            Format::Raw => t!("RAW 데이터", "Raw data"),
+            Format::HexValues => t!("16진 값", "Hex values"),
+            Format::Text => t!("디코딩된 텍스트", "Decoded text"),
         }
     }
 
     /// 저장 대화상자의 (필터 이름, 확장자들).
     pub fn filter(self) -> (&'static str, &'static [&'static str]) {
         match self {
-            Format::Pascal => ("Pascal 소스", &["pas", "inc"]),
-            Format::C => ("C 소스", &["c", "h"]),
-            Format::CSharp => ("C# 소스", &["cs"]),
-            Format::Java => ("Java 소스", &["java"]),
-            Format::VbNet => ("VB.NET 소스", &["vb"]),
-            Format::PureBasic => ("PureBasic 소스", &["pb", "pbi"]),
-            Format::Editor | Format::HexValues | Format::Text => ("텍스트", &["txt"]),
+            Format::Pascal => (t!("Pascal 소스", "Pascal source"), &["pas", "inc"]),
+            Format::C => (t!("C 소스", "C source"), &["c", "h"]),
+            Format::CSharp => (t!("C# 소스", "C# source"), &["cs"]),
+            Format::Java => (t!("Java 소스", "Java source"), &["java"]),
+            Format::VbNet => (t!("VB.NET 소스", "VB.NET source"), &["vb"]),
+            Format::PureBasic => (t!("PureBasic 소스", "PureBasic source"), &["pb", "pbi"]),
+            Format::Editor | Format::HexValues | Format::Text => (t!("텍스트", "Text"), &["txt"]),
             Format::Html => ("HTML", &["html", "htm"]),
             Format::Rtf => ("Richtext", &["rtf"]),
             Format::Tex => ("TeX", &["tex"]),
@@ -75,7 +75,7 @@ impl Format {
             Format::S28 => ("S28", &["s28", "mot", "srec"]),
             Format::S37 => ("S37", &["s37", "mot", "srec"]),
             Format::IHex16 | Format::IHex20 | Format::IHex32 => ("Intel Hex", &["hex", "ihx"]),
-            Format::Raw => ("모든 파일", &["bin"]),
+            Format::Raw => (t!("모든 파일", "All files"), &["bin"]),
         }
     }
 
@@ -166,7 +166,7 @@ impl Exporter {
         };
         if let Some(&(_, e)) = runs.last() {
             if e > limit {
-                return Err(format!("{}로는 주소 {:X}h까지만 내보낼 수 있습니다. (끝 오프셋 {:X}h)", fmt.label(), limit - 1, e - 1));
+                return Err(tf!("{}로는 주소 {:X}h까지만 내보낼 수 있습니다. (끝 오프셋 {:X}h)", "{} can only address up to {:X}h. (end offset {:X}h)", fmt.label(), limit - 1, e - 1));
             }
         }
         let digits = match meta.base {
@@ -247,7 +247,7 @@ impl Exporter {
             let n = CHUNK.min(run_end - self.pos);
             let data = buf.read_vec(self.pos, n).map_err(|e| e.to_string())?;
             if data.is_empty() {
-                return Err("데이터를 읽을 수 없습니다.".into());
+                return Err(t!("데이터를 읽을 수 없습니다.", "Cannot read the data.").into());
             }
             self.emit(&data, out);
             self.pos += data.len() as u64;
@@ -677,11 +677,11 @@ impl ImportFormat {
 
 fn hex_bytes(s: &str, line: usize) -> Result<Vec<u8>, String> {
     if s.len() % 2 != 0 || !s.is_ascii() {
-        return Err(format!("{line}번째 줄: 16진수 자릿수가 올바르지 않습니다."));
+        return Err(tf!("{line}번째 줄: 16진수 자릿수가 올바르지 않습니다.", "Line {line}: invalid number of hex digits."));
     }
     (0..s.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| format!("{line}번째 줄: 16진수가 아닌 문자가 있습니다.")))
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| tf!("{line}번째 줄: 16진수가 아닌 문자가 있습니다.", "Line {line}: contains non-hex characters.")))
         .collect()
 }
 
@@ -716,7 +716,7 @@ pub fn import(fmt: ImportFormat, text: &str) -> Result<Vec<(u64, Vec<u8>)>, Stri
         ImportFormat::TekExtended => parse_tek(text)?,
     };
     if recs.iter().all(|r| r.1.is_empty()) {
-        return Err("데이터 레코드가 없습니다.".into());
+        return Err(t!("데이터 레코드가 없습니다.", "No data records.").into());
     }
     Ok(merge_records(recs))
 }
@@ -731,26 +731,26 @@ fn parse_srec(text: &str) -> Result<Vec<(u64, Vec<u8>)>, String> {
         }
         let b = l.as_bytes();
         if b[0] != b'S' && b[0] != b's' || l.len() < 4 {
-            return Err(format!("{ln}번째 줄: S-Record 형식이 아닙니다."));
+            return Err(tf!("{ln}번째 줄: S-Record 형식이 아닙니다.", "Line {ln}: not an S-Record."));
         }
         let ty = b[1];
         let bytes = hex_bytes(&l[2..], ln)?;
         let count = bytes[0] as usize;
         if count + 1 != bytes.len() {
-            return Err(format!("{ln}번째 줄: 바이트 수가 맞지 않습니다."));
+            return Err(tf!("{ln}번째 줄: 바이트 수가 맞지 않습니다.", "Line {ln}: byte count does not match."));
         }
         let sum: u32 = bytes[..bytes.len() - 1].iter().map(|&x| x as u32).sum();
         if !(sum as u8) != bytes[bytes.len() - 1] {
-            return Err(format!("{ln}번째 줄: 체크섬이 틀립니다."));
+            return Err(tf!("{ln}번째 줄: 체크섬이 틀립니다.", "Line {ln}: wrong checksum."));
         }
         let aw = match ty {
             b'0' | b'1' | b'5' | b'9' => 2,
             b'2' | b'6' | b'8' => 3,
             b'3' | b'7' => 4,
-            _ => return Err(format!("{ln}번째 줄: 알 수 없는 레코드 S{}", ty as char)),
+            _ => return Err(tf!("{ln}번째 줄: 알 수 없는 레코드 S{}", "Line {ln}: unknown record S{}", ty as char)),
         };
         if count < aw + 1 {
-            return Err(format!("{ln}번째 줄: 레코드가 너무 짧습니다."));
+            return Err(tf!("{ln}번째 줄: 레코드가 너무 짧습니다.", "Line {ln}: record too short."));
         }
         if matches!(ty, b'1' | b'2' | b'3') {
             let addr = bytes[1..1 + aw].iter().fold(0u64, |a, &x| (a << 8) | x as u64);
@@ -770,15 +770,15 @@ fn parse_ihex(text: &str) -> Result<Vec<(u64, Vec<u8>)>, String> {
             continue;
         }
         let Some(body) = l.strip_prefix(':') else {
-            return Err(format!("{ln}번째 줄: ':'로 시작하지 않습니다."));
+            return Err(tf!("{ln}번째 줄: ':'로 시작하지 않습니다.", "Line {ln}: does not start with ':'."));
         };
         let bytes = hex_bytes(body, ln)?;
         if bytes.len() < 5 || bytes[0] as usize + 5 != bytes.len() {
-            return Err(format!("{ln}번째 줄: 바이트 수가 맞지 않습니다."));
+            return Err(tf!("{ln}번째 줄: 바이트 수가 맞지 않습니다.", "Line {ln}: byte count does not match."));
         }
         let sum: u32 = bytes.iter().map(|&x| x as u32).sum();
         if sum as u8 != 0 {
-            return Err(format!("{ln}번째 줄: 체크섬이 틀립니다."));
+            return Err(tf!("{ln}번째 줄: 체크섬이 틀립니다.", "Line {ln}: wrong checksum."));
         }
         let addr = u16::from_be_bytes([bytes[1], bytes[2]]) as u64;
         let data = &bytes[4..bytes.len() - 1];
@@ -788,7 +788,7 @@ fn parse_ihex(text: &str) -> Result<Vec<(u64, Vec<u8>)>, String> {
             2 if data.len() == 2 => base = (u16::from_be_bytes([data[0], data[1]]) as u64) << 4,
             4 if data.len() == 2 => base = (u16::from_be_bytes([data[0], data[1]]) as u64) << 16,
             3 | 5 => {}
-            t => return Err(format!("{ln}번째 줄: 알 수 없는 레코드 형식 {t:02X}")),
+            t => return Err(tf!("{ln}번째 줄: 알 수 없는 레코드 형식 {t:02X}", "Line {ln}: unknown record type {t:02X}")),
         }
     }
     Ok(recs)
@@ -817,34 +817,34 @@ fn parse_tek(text: &str) -> Result<Vec<(u64, Vec<u8>)>, String> {
         }
         let b = l.as_bytes();
         if b[0] != b'%' || b.len() < 7 {
-            return Err(format!("{ln}번째 줄: 확장 Tektronix 형식이 아닙니다."));
+            return Err(tf!("{ln}번째 줄: 확장 Tektronix 형식이 아닙니다.", "Line {ln}: not an extended Tektronix record."));
         }
-        let len = usize::from_str_radix(&l[1..3], 16).map_err(|_| format!("{ln}번째 줄: 길이가 올바르지 않습니다."))?;
+        let len = usize::from_str_radix(&l[1..3], 16).map_err(|_| tf!("{ln}번째 줄: 길이가 올바르지 않습니다.", "Line {ln}: invalid length."))?;
         if len != b.len() - 1 {
-            return Err(format!("{ln}번째 줄: 길이가 맞지 않습니다."));
+            return Err(tf!("{ln}번째 줄: 길이가 맞지 않습니다.", "Line {ln}: length does not match."));
         }
         let ty = b[3];
-        let ck = u8::from_str_radix(&l[4..6], 16).map_err(|_| format!("{ln}번째 줄: 체크섬이 올바르지 않습니다."))?;
+        let ck = u8::from_str_radix(&l[4..6], 16).map_err(|_| tf!("{ln}번째 줄: 체크섬이 올바르지 않습니다.", "Line {ln}: invalid checksum."))?;
         let mut sum = 0u32;
         for (k, &c) in b.iter().enumerate().skip(1) {
             if k == 4 || k == 5 {
                 continue;
             }
-            sum += val(c).ok_or_else(|| format!("{ln}번째 줄: 잘못된 문자"))?;
+            sum += val(c).ok_or_else(|| tf!("{ln}번째 줄: 잘못된 문자", "Line {ln}: invalid character"))?;
         }
         if sum as u8 != ck {
-            return Err(format!("{ln}번째 줄: 체크섬이 틀립니다."));
+            return Err(tf!("{ln}번째 줄: 체크섬이 틀립니다.", "Line {ln}: wrong checksum."));
         }
         if ty == b'6' {
             let aw = match val(b[6]) {
                 Some(0) => 16,
                 Some(n) if n <= 15 => n as usize,
-                _ => return Err(format!("{ln}번째 줄: 주소 길이가 올바르지 않습니다.")),
+                _ => return Err(tf!("{ln}번째 줄: 주소 길이가 올바르지 않습니다.", "Line {ln}: invalid address length.")),
             };
             if b.len() < 7 + aw {
-                return Err(format!("{ln}번째 줄: 레코드가 너무 짧습니다."));
+                return Err(tf!("{ln}번째 줄: 레코드가 너무 짧습니다.", "Line {ln}: record too short."));
             }
-            let addr = u64::from_str_radix(&l[7..7 + aw], 16).map_err(|_| format!("{ln}번째 줄: 주소가 올바르지 않습니다."))?;
+            let addr = u64::from_str_radix(&l[7..7 + aw], 16).map_err(|_| tf!("{ln}번째 줄: 주소가 올바르지 않습니다.", "Line {ln}: invalid address."))?;
             recs.push((addr, hex_bytes(&l[7 + aw..], ln)?));
         } else if ty == b'8' {
             break;

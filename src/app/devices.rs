@@ -76,17 +76,19 @@ impl DevicesUi {
     }
 }
 
-pub const SECTOR_PRESETS: [(u32, &str); 4] = [(512, "512 (하드 디스크·플로피)"), (2048, "2048 (CD·DVD)"), (4096, "4096 (고급 포맷 디스크)"), (256, "256")];
+pub fn sector_presets() -> [(u32, &'static str); 4] {
+    [(512, t!("512 (하드 디스크·플로피)", "512 (hard disks, floppies)")), (2048, "2048 (CD·DVD)"), (4096, t!("4096 (고급 포맷 디스크)", "4096 (Advanced Format disks)")), (256, "256")]
+}
 
 pub fn human_size(n: u64) -> String {
-    const U: [&str; 6] = ["바이트", "KB", "MB", "GB", "TB", "PB"];
+    let units: [&str; 6] = [t!("바이트", "bytes"), "KB", "MB", "GB", "TB", "PB"];
     let mut v = n as f64;
     let mut i = 0;
-    while v >= 1024.0 && i + 1 < U.len() {
+    while v >= 1024.0 && i + 1 < units.len() {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{n} 바이트") } else { format!("{v:.1} {}", U[i]) }
+    if i == 0 { tf!("{n} 바이트", "{n} bytes") } else { format!("{v:.1} {}", units[i]) }
 }
 
 fn admin_hint(ui: &mut egui::Ui) -> bool {
@@ -95,8 +97,8 @@ fn admin_hint(ui: &mut egui::Ui) -> bool {
     }
     let mut restart = false;
     ui.horizontal(|ui| {
-        ui.colored_label(Color32::from_rgb(200, 120, 0), "관리자 권한이 아니어서 일부 항목은 열 수 없습니다.");
-        restart = ui.button("관리자 권한으로 다시 시작").clicked();
+        ui.colored_label(Color32::from_rgb(200, 120, 0), t!("관리자 권한이 아니어서 일부 항목은 열 수 없습니다.", "Not running as administrator, so some items cannot be opened."));
+        restart = ui.button(t!("관리자 권한으로 다시 시작", "Restart as administrator")).clicked();
     });
     restart
 }
@@ -145,30 +147,30 @@ impl App {
         let mut open = true;
         let mut chosen: Option<(DiskInfo, bool)> = None;
         let mut restart = false;
-        egui::Window::new("디스크 열기").open(&mut open).collapsible(false).default_size([620.0, 380.0]).show(ctx, |ui| {
+        egui::Window::new(t!("디스크 열기", "Open disk")).open(&mut open).collapsible(false).default_size([620.0, 380.0]).show(ctx, |ui| {
             restart = admin_hint(ui);
             let d = &mut self.tools.dev.disk;
-            ui.label("삽입된 디스크:");
+            ui.label(t!("삽입된 디스크:", "Available disks:"));
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_min_size(egui::vec2(580.0, 240.0));
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     egui::Grid::new("disks").num_columns(4).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                        ui.strong("이름");
-                        ui.strong("종류");
-                        ui.strong("크기");
-                        ui.strong("하드웨어 ID · 파일 시스템");
+                        ui.strong(t!("이름", "Name"));
+                        ui.strong(t!("종류", "Type"));
+                        ui.strong(t!("크기", "Size"));
+                        ui.strong(t!("하드웨어 ID · 파일 시스템", "Hardware ID · File system"));
                         ui.end_row();
                         let mut last_kind_physical = None;
                         for (i, info) in d.list.iter().enumerate() {
                             let phys = info.kind == DiskKind::Physical;
                             if last_kind_physical != Some(phys) {
                                 last_kind_physical = Some(phys);
-                                ui.label(RichText::new(if phys { "물리 디스크" } else { "논리 디스크" }).italics().weak());
+                                ui.label(RichText::new(if phys { t!("물리 디스크", "Physical disks") } else { t!("논리 디스크", "Logical disks") }).italics().weak());
                                 ui.end_row();
                             }
                             let mut name = format!("  {}", info.name);
                             if info.system {
-                                name += "  (시스템)";
+                                name += t!("  (시스템)", "  (system)");
                             }
                             let r = ui.selectable_label(d.sel == Some(i), name);
                             if r.clicked() {
@@ -196,20 +198,20 @@ impl App {
             ui.horizontal(|ui| {
                 if sys_sel {
                     let mut t = true;
-                    ui.add_enabled(false, egui::Checkbox::new(&mut t, "읽기전용으로 열기"));
-                    ui.colored_label(Color32::from_rgb(200, 120, 0), "Windows가 설치된 디스크는 읽기 전용으로만 엽니다.");
+                    ui.add_enabled(false, egui::Checkbox::new(&mut t, t!("읽기전용으로 열기", "Open as read-only")));
+                    ui.colored_label(Color32::from_rgb(200, 120, 0), t!("Windows가 설치된 디스크는 읽기 전용으로만 엽니다.", "The disk Windows is installed on is always opened read-only."));
                 } else {
-                    ui.checkbox(&mut d.readonly, "읽기전용으로 열기");
+                    ui.checkbox(&mut d.readonly, t!("읽기전용으로 열기", "Open as read-only"));
                 }
             });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.add_enabled(d.sel.is_some(), egui::Button::new("확인")).clicked() {
+                if ui.add_enabled(d.sel.is_some(), egui::Button::new(t!("확인", "OK"))).clicked() {
                     if let Some(info) = d.sel.and_then(|i| d.list.get(i)) {
                         chosen = Some((info.clone(), d.readonly));
                     }
                 }
-                if ui.button("새로 고침").clicked() {
+                if ui.button(t!("새로 고침", "Refresh")).clicked() {
                     d.list = disk::list();
                     d.sel = None;
                 }
@@ -230,18 +232,18 @@ impl App {
         let Some((path, name)) = self.tools.dev.write_warn.clone() else { return };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("disk_write_warn")).show(ctx, |ui| {
-            ui.heading("디스크 쓰기 경고");
-            ui.label(format!("{name} ({path})을(를) 쓰기 권한으로 엽니다."));
-            ui.label("잘못 고치면 데이터가 손상되거나 시스템이 시작되지 않을 수 있습니다.\n저장하기 전에는 디스크에 아무것도 쓰지 않습니다.");
-            ui.checkbox(&mut self.cfg.disk_write_warn, "쓰기 권한으로 디스크 열 때 알리기");
+            ui.heading(t!("디스크 쓰기 경고", "Disk write warning"));
+            ui.label(tf!("{name} ({path})을(를) 쓰기 권한으로 엽니다.", "Opening {name} ({path}) with write access."));
+            ui.label(t!("잘못 고치면 데이터가 손상되거나 시스템이 시작되지 않을 수 있습니다.\n저장하기 전에는 디스크에 아무것도 쓰지 않습니다.", "Careless changes can destroy data or make the system unbootable.\nNothing is written to the disk until you save."));
+            ui.checkbox(&mut self.cfg.disk_write_warn, t!("쓰기 권한으로 디스크 열 때 알리기", "Warn when opening a disk with write access"));
             ui.horizontal(|ui| {
-                if ui.button("쓰기 권한으로 열기").clicked() {
+                if ui.button(t!("쓰기 권한으로 열기", "Open with write access")).clicked() {
                     answer = Some(false);
                 }
-                if ui.button("읽기 전용으로 열기").clicked() {
+                if ui.button(t!("읽기 전용으로 열기", "Open read-only")).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("취소").clicked() {
+                if ui.button(t!("취소", "Cancel")).clicked() {
                     self.tools.dev.write_warn = None;
                 }
             });
@@ -256,7 +258,7 @@ impl App {
     // ── 디스크 이미지 ─────────────────────────────
 
     pub(super) fn open_image_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().set_title("디스크 이미지 열기").add_filter("디스크 이미지", &["img", "ima", "iso", "bin", "dd", "raw", "vhd"]).add_filter("모든 파일", &["*"]).pick_file() {
+        if let Some(p) = rfd::FileDialog::new().set_title(t!("디스크 이미지 열기", "Open disk image")).add_filter(t!("디스크 이미지", "Disk images"), &["img", "ima", "iso", "bin", "dd", "raw", "vhd"]).add_filter(t!("모든 파일", "All files"), &["*"]).pick_file() {
             let s = &mut self.tools.dev.sector;
             s.path = Some(p);
             s.open = true;
@@ -275,7 +277,7 @@ impl App {
                 self.cfg.push_recent_image(p, sector);
                 self.cfg.save();
             }
-            Err(e) => self.message = Some(format!("디스크 이미지를 열 수 없습니다.\n{}\n\n{e}", p.display())),
+            Err(e) => self.message = Some(tf!("디스크 이미지를 열 수 없습니다.\n{}\n\n{e}", "Cannot open the disk image.\n{}\n\n{e}", p.display())),
         }
     }
 
@@ -285,26 +287,26 @@ impl App {
         }
         let mut open = true;
         let mut ok = None;
-        egui::Window::new("섹터 크기").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Window::new(t!("섹터 크기", "Sector size")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             let s = &mut self.tools.dev.sector;
-            ui.label("섹터 크기 지정:");
+            ui.label(t!("섹터 크기 지정:", "Sector size:"));
             egui::ComboBox::from_id_salt("sector_size").selected_text(s.text.clone()).width(240.0).show_ui(ui, |ui| {
-                for (n, label) in SECTOR_PRESETS {
+                for (n, label) in sector_presets() {
                     if ui.selectable_label(s.text == n.to_string(), label).clicked() {
                         s.text = n.to_string();
                     }
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("직접 입력:");
+                ui.label(t!("직접 입력:", "Custom:"));
                 ui.add(egui::TextEdit::singleline(&mut s.text).desired_width(80.0));
-                ui.label("바이트");
+                ui.label(t!("바이트", "bytes"));
             });
             let v: Option<u32> = s.text.trim().parse().ok().filter(|&v: &u32| v > 0 && v <= 1 << 20);
             if v.is_none() {
-                ui.colored_label(Color32::RED, "1 ~ 1048576 사이의 숫자를 입력하세요.");
+                ui.colored_label(Color32::RED, t!("1 ~ 1048576 사이의 숫자를 입력하세요.", "Enter a number between 1 and 1048576."));
             }
-            if ui.add_enabled(v.is_some(), egui::Button::new("확인")).clicked() {
+            if ui.add_enabled(v.is_some(), egui::Button::new(t!("확인", "OK"))).clicked() {
                 ok = v;
             }
         });
@@ -318,7 +320,7 @@ impl App {
                 if let Some(p) = d.path.clone() {
                     let modified = d.is_modified();
                     if modified {
-                        self.message = Some("변경 내용을 먼저 저장하세요.".into());
+                        self.message = Some(t!("변경 내용을 먼저 저장하세요.", "Save your changes first.").into());
                     } else {
                         match Document::open_image(&p, sz) {
                             Ok(nd) => {
@@ -369,7 +371,7 @@ impl App {
                 self.active = self.docs.len() - 1;
                 self.tools.dev.show_sections = true;
                 if ro {
-                    self.status = "쓰기 권한 없이 열었습니다(읽기 전용).".into();
+                    self.status = t!("쓰기 권한 없이 열었습니다(읽기 전용).", "Opened without write access (read-only).").into();
                 }
             }
             Err(e) => self.message = Some(e.to_string()),
@@ -383,13 +385,13 @@ impl App {
         let mut open = true;
         let mut chosen: Option<(u32, String)> = None;
         let mut restart = false;
-        egui::Window::new("메인 메모리 열기").open(&mut open).collapsible(false).default_size([520.0, 460.0]).show(ctx, |ui| {
+        egui::Window::new(t!("메인 메모리 열기", "Open main memory")).open(&mut open).collapsible(false).default_size([520.0, 460.0]).show(ctx, |ui| {
             restart = admin_hint(ui);
             let r = &mut self.tools.dev.ram;
             ui.horizontal(|ui| {
-                ui.label("찾기:");
+                ui.label(t!("찾기:", "Search:"));
                 ui.add(egui::TextEdit::singleline(&mut r.filter).desired_width(200.0));
-                if ui.button("새로 고침").clicked() {
+                if ui.button(t!("새로 고침", "Refresh")).clicked() {
                     r.list = ram::processes();
                 }
             });
@@ -407,7 +409,7 @@ impl App {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_min_size(egui::vec2(480.0, 300.0));
                 ui.horizontal(|ui| {
-                    for (k, (label, w)) in [("이름", 260.0), ("PID", 80.0), ("종류", 80.0)].into_iter().enumerate() {
+                    for (k, (label, w)) in [(t!("이름", "Name"), 260.0), ("PID", 80.0), (t!("종류", "Type"), 80.0)].into_iter().enumerate() {
                         let arrow = if r.sort == k as u8 { if r.desc { " ▼" } else { " ▲" } } else { "" };
                         if ui.add_sized([w, 18.0], egui::Button::new(RichText::new(format!("{label}{arrow}")).strong()).frame(false)).clicked() {
                             sort_click = Some(k as u8);
@@ -421,8 +423,8 @@ impl App {
                             let resp = ui.add_sized([260.0, h], egui::Button::selectable(r.sel == Some(p.pid), p.name.as_str()));
                             ui.add_sized([80.0, h], egui::Label::new(p.pid.to_string()));
                             ui.add_sized([80.0, h], egui::Label::new(match p.bits {
-                                32 => "32비트",
-                                64 => "64비트",
+                                32 => t!("32비트", "32-bit"),
+                                64 => t!("64비트", "64-bit"),
                                 _ => "?",
                             }));
                             if resp.clicked() {
@@ -443,12 +445,12 @@ impl App {
                     r.desc = false;
                 }
             }
-            if ui.checkbox(&mut self.cfg.ram_fold, "접근할 수 없는 메모리 영역 숨기기").changed() {
+            if ui.checkbox(&mut self.cfg.ram_fold, t!("접근할 수 없는 메모리 영역 숨기기", "Hide inaccessible memory regions")).changed() {
                 self.cfg.save();
             }
             ui.separator();
             let r = &mut self.tools.dev.ram;
-            if ui.add_enabled(r.sel.is_some(), egui::Button::new("확인")).clicked() {
+            if ui.add_enabled(r.sel.is_some(), egui::Button::new(t!("확인", "OK"))).clicked() {
                 if let Some(p) = r.list.iter().find(|p| Some(p.pid) == r.sel) {
                     chosen = Some((p.pid, p.name.clone()));
                 }
@@ -469,14 +471,14 @@ impl App {
 
     pub(super) fn restart_as_admin(&mut self) {
         if self.docs.iter().any(|d| d.is_modified()) {
-            self.message = Some("저장하지 않은 문서가 있습니다. 먼저 저장하거나 닫은 뒤 다시 시도하세요.".into());
+            self.message = Some(t!("저장하지 않은 문서가 있습니다. 먼저 저장하거나 닫은 뒤 다시 시도하세요.", "There are unsaved documents. Save or close them first, then try again.").into());
             return;
         }
         let files: Vec<String> = self.docs.iter().filter_map(|d| d.path.as_ref()).map(|p| p.display().to_string()).collect();
         if disk::restart_elevated(&files) {
             self.quit_now = true;
         } else {
-            self.status = "관리자 권한으로 다시 시작하지 못했습니다(취소됨).".into();
+            self.status = t!("관리자 권한으로 다시 시작하지 못했습니다(취소됨).", "Could not restart as administrator (cancelled).").into();
         }
     }
 
@@ -491,13 +493,13 @@ impl App {
         let text = &mut self.tools.dev.sector_text;
         ui.horizontal(|ui| {
             let mut go = None;
-            if ui.button("|◀").on_hover_text("첫 섹터").clicked() {
+            if ui.button("|◀").on_hover_text(t!("첫 섹터", "First sector")).clicked() {
                 go = Some(0);
             }
-            if ui.button("◀").on_hover_text("이전 섹터").clicked() {
+            if ui.button("◀").on_hover_text(t!("이전 섹터", "Previous sector")).clicked() {
                 go = Some(cur.saturating_sub(1));
             }
-            ui.label("섹터");
+            ui.label(t!("섹터", "Sector"));
             let resp = ui.add(egui::TextEdit::singleline(text).desired_width(110.0).hint_text(cur.to_string()));
             if !resp.has_focus() && !resp.lost_focus() {
                 *text = cur.to_string();
@@ -508,15 +510,15 @@ impl App {
                 }
             }
             ui.label(format!("/ {}", count - 1));
-            if ui.button("▶").on_hover_text("다음 섹터").clicked() {
+            if ui.button("▶").on_hover_text(t!("다음 섹터", "Next sector")).clicked() {
                 go = Some((cur + 1).min(count - 1));
             }
-            if ui.button("▶|").on_hover_text("마지막 섹터").clicked() {
+            if ui.button("▶|").on_hover_text(t!("마지막 섹터", "Last sector")).clicked() {
                 go = Some(count - 1);
             }
             ui.separator();
-            ui.label(format!("섹터 크기: {ss} 바이트"));
-            if d.device.is_none() && ui.small_button("변경...").clicked() {
+            ui.label(tf!("섹터 크기: {ss} 바이트", "Sector size: {ss} bytes"));
+            if d.device.is_none() && ui.small_button(t!("변경...", "Change...")).clicked() {
                 self.tools.dev.sector.path = None;
                 self.tools.dev.sector.text = ss.to_string();
                 self.tools.dev.sector.open = true;
@@ -539,14 +541,14 @@ impl App {
         let regions = d.buf.source.regions().to_vec();
         let caret = d.caret;
         ui.horizontal(|ui| {
-            ui.strong("메모리 섹션");
-            if ui.small_button("새로 고침 (F5)").clicked() && !d.is_modified() {
+            ui.strong(t!("메모리 섹션", "Memory sections"));
+            if ui.small_button(t!("새로 고침 (F5)", "Refresh (F5)")).clicked() && !d.is_modified() {
                 d.reload();
             }
         });
         let only = ui.memory(|m| m.data.get_temp::<bool>(egui::Id::unique("sections_only_committed"))).unwrap_or(true);
         let mut only2 = only;
-        ui.checkbox(&mut only2, "커밋된 영역만");
+        ui.checkbox(&mut only2, t!("커밋된 영역만", "Committed only"));
         if only2 != only {
             ui.memory_mut(|m| m.data.insert_temp(egui::Id::unique("sections_only_committed"), only2));
         }
@@ -588,18 +590,18 @@ impl App {
         let mut open = true;
         let mut start = false;
         let mut restart = false;
-        egui::Window::new("디스크 복제").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Window::new(t!("디스크 복제", "Disk clone")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             restart = admin_hint(ui);
             let c = &mut self.tools.dev.clone;
             let name = |sel: Option<usize>, list: &[DiskInfo]| match sel.and_then(|i| list.get(i)) {
                 Some(d) => format!("{} ({}, {})", d.name, d.kind.label(), d.size.map(human_size).unwrap_or_default()),
-                None => "디스크 이미지 파일".into(),
+                None => t!("디스크 이미지 파일", "Disk image file").into(),
             };
-            for (k, label) in ["소스 디스크(&S)", "목표 디스크(&T)"].into_iter().enumerate() {
+            for (k, label) in [t!("소스 디스크(&S)", "Source disk(&S)"), t!("목표 디스크(&T)", "Target disk(&T)")].into_iter().enumerate() {
                 ui.label(label.replace("(&S)", "").replace("(&T)", ""));
                 let sel = if k == 0 { &mut c.src } else { &mut c.dst };
                 egui::ComboBox::from_id_salt(("clone", k)).width(420.0).selected_text(name(*sel, &c.list)).show_ui(ui, |ui| {
-                    ui.selectable_value(sel, None, "디스크 이미지 파일");
+                    ui.selectable_value(sel, None, t!("디스크 이미지 파일", "Disk image file"));
                     for (i, d) in c.list.iter().enumerate() {
                         if k == 1 && d.system {
                             continue; // 시스템 디스크에는 쓰지 않는다
@@ -611,8 +613,8 @@ impl App {
                     let file = if k == 0 { &mut c.src_file } else { &mut c.dst_file };
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(file).desired_width(340.0));
-                        if ui.button("찾아보기...").clicked() {
-                            let dlg = rfd::FileDialog::new().add_filter("디스크 이미지", &["img", "iso", "bin", "dd", "raw"]).add_filter("모든 파일", &["*"]);
+                        if ui.button(t!("찾아보기...", "Browse...")).clicked() {
+                            let dlg = rfd::FileDialog::new().add_filter(t!("디스크 이미지", "Disk images"), &["img", "iso", "bin", "dd", "raw"]).add_filter(t!("모든 파일", "All files"), &["*"]);
                             let p = if k == 0 { dlg.pick_file() } else { dlg.save_file() };
                             if let Some(p) = p {
                                 *file = p.display().to_string();
@@ -626,10 +628,10 @@ impl App {
             let dst = c.dst.map(|i| c.list[i].path.clone()).unwrap_or(c.dst_file.clone());
             let valid = !src.trim().is_empty() && !dst.trim().is_empty() && src != dst;
             if c.dst.is_some() {
-                ui.colored_label(Color32::from_rgb(200, 60, 0), "목표 디스크의 모든 데이터를 덮어씁니다.");
+                ui.colored_label(Color32::from_rgb(200, 60, 0), t!("목표 디스크의 모든 데이터를 덮어씁니다.", "All data on the target disk will be overwritten."));
             }
             ui.separator();
-            if ui.add_enabled(valid, egui::Button::new("확인")).clicked() {
+            if ui.add_enabled(valid, egui::Button::new(t!("확인", "OK"))).clicked() {
                 c.confirm = true;
             }
         });
@@ -640,13 +642,13 @@ impl App {
             let c = &self.tools.dev.clone;
             let dst_name = c.dst.map(|i| c.list[i].name.clone()).unwrap_or(c.dst_file.clone());
             let m = egui::Modal::new(egui::Id::unique("clone_confirm")).show(ctx, |ui| {
-                ui.heading("디스크 복제");
-                ui.label(format!("{dst_name}의 내용을 모두 덮어씁니다. 되돌릴 수 없습니다. 계속할까요?"));
+                ui.heading(t!("디스크 복제", "Disk clone"));
+                ui.label(tf!("{dst_name}의 내용을 모두 덮어씁니다. 되돌릴 수 없습니다. 계속할까요?", "Everything on {dst_name} will be overwritten. This cannot be undone. Continue?"));
                 ui.horizontal(|ui| {
-                    if ui.button("복제 시작").clicked() {
+                    if ui.button(t!("복제 시작", "Start cloning")).clicked() {
                         start = true;
                     }
-                    if ui.button("취소").clicked() {
+                    if ui.button(t!("취소", "Cancel")).clicked() {
                         self.tools.dev.clone.confirm = false;
                     }
                 });
@@ -661,12 +663,12 @@ impl App {
             let src = c.src.map(|i| c.list[i].path.clone()).unwrap_or(c.src_file.clone());
             let dst = c.dst.map(|i| c.list[i].path.clone()).unwrap_or(c.dst_file.clone());
             if self.tools.job.is_some() {
-                self.message = Some("다른 작업이 진행 중입니다.".into());
+                self.message = Some(t!("다른 작업이 진행 중입니다.", "Another task is running.").into());
                 return;
             }
             // 목표 디스크가 열려 있으면 닫아야 한다
             if self.docs.iter().any(|d| d.device.as_deref() == Some(dst.as_str()) || d.path.as_ref().is_some_and(|p| p.display().to_string() == dst)) {
-                self.message = Some("목표가 열려 있습니다. 먼저 닫으세요.".into());
+                self.message = Some(t!("목표가 열려 있습니다. 먼저 닫으세요.", "The target is open. Close it first.").into());
                 return;
             }
             match CloneJob::new(&src, &dst) {
@@ -674,7 +676,7 @@ impl App {
                     c.open = false;
                     self.tools.job = Some(Job::Clone(Box::new(j)));
                 }
-                Err(e) => self.message = Some(format!("복제를 시작할 수 없습니다: {e}")),
+                Err(e) => self.message = Some(tf!("복제를 시작할 수 없습니다: {e}", "Cannot start cloning: {e}")),
             }
         }
         if !open {

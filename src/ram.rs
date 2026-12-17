@@ -40,16 +40,16 @@ impl Region {
     }
     pub fn state_name(&self) -> &'static str {
         match self.state {
-            MEM_COMMIT => "커밋",
-            MEM_RESERVE => "예약",
-            _ => "사용 안 함",
+            MEM_COMMIT => t!("커밋", "commit"),
+            MEM_RESERVE => t!("예약", "reserve"),
+            _ => t!("사용 안 함", "free"),
         }
     }
     pub fn kind_name(&self) -> &'static str {
         match self.kind {
-            MEM_IMAGE => "이미지",
-            MEM_MAPPED => "매핑",
-            MEM_PRIVATE => "개인",
+            MEM_IMAGE => t!("이미지", "image"),
+            MEM_MAPPED => t!("매핑", "mapped"),
+            MEM_PRIVATE => t!("개인", "private"),
             _ => "",
         }
     }
@@ -70,10 +70,10 @@ impl Region {
         };
         let mut s = base.to_string();
         if self.protect & PAGE_GUARD != 0 {
-            s += " 보호";
+            s += t!(" 보호", " guard");
         }
         if self.protect & PAGE_NOCACHE != 0 {
-            s += " 캐시 없음";
+            s += t!(" 캐시 없음", " no-cache");
         }
         s
     }
@@ -173,8 +173,8 @@ impl RamSource {
         }
         if h.is_null() {
             let e = io::Error::last_os_error();
-            let hint = if e.raw_os_error() == Some(5) { " (권한이 없거나 보호된 프로세스입니다. 관리자 권한으로 실행해 보세요.)" } else { "" };
-            return Err(io::Error::new(e.kind(), format!("프로세스 {pid}를 열 수 없습니다: {e}{hint}")));
+            let hint = if e.raw_os_error() == Some(5) { t!(" (권한이 없거나 보호된 프로세스입니다. 관리자 권한으로 실행해 보세요.)", " (Access denied or protected process. Try running as administrator.)") } else { "" };
+            return Err(io::Error::new(e.kind(), tf!("프로세스 {pid}를 열 수 없습니다: {e}{hint}", "Cannot open process {pid}: {e}{hint}")));
         }
         let wow = is_wow64(h).unwrap_or(false);
         let len = if wow || cfg!(target_pointer_width = "32") {
@@ -314,7 +314,7 @@ impl DataSource for RamSource {
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         if !self.writable {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "쓰기 권한 없이 열린 프로세스입니다."));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, t!("쓰기 권한 없이 열린 프로세스입니다.", "The process was opened without write access.")));
         }
         let mut written = 0usize;
         let ok = unsafe { WriteProcessMemory(self.h, offset as *const _, data.as_ptr() as *const _, data.len(), &mut written) != 0 && written == data.len() };

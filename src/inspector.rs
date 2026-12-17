@@ -176,7 +176,7 @@ fn fmt_unix(secs: i64, frac: Option<u32>) -> String {
 
 /// "YYYY-MM-DD[ HH:MM[:SS[.fffffff]]]" → (유닉스 초, 100ns 단위 나머지)
 fn parse_datetime(s: &str) -> Result<(i64, u32), String> {
-    let err = || "날짜 형식: YYYY-MM-DD HH:MM:SS".to_string();
+    let err = || t!("날짜 형식: YYYY-MM-DD HH:MM:SS", "Date format: YYYY-MM-DD HH:MM:SS").to_string();
     let s = s.trim();
     let (date, time) = match s.split_once([' ', 'T']) {
         Some((a, b)) => (a, b.trim()),
@@ -225,7 +225,7 @@ fn disasm(bytes: &[u8], bitness: u32, ip: u64) -> Result<(String, usize), String
     let mut dec = Decoder::with_ip(bitness, bytes, ip, DecoderOptions::NONE);
     let ins = dec.decode();
     if ins.is_invalid() {
-        return Err("잘못된 명령어".into());
+        return Err(t!("잘못된 명령어", "invalid instruction").into());
     }
     let mut s = String::new();
     let mut f = IntelFormatter::new();
@@ -235,21 +235,21 @@ fn disasm(bytes: &[u8], bitness: u32, ip: u64) -> Result<(String, usize), String
 }
 
 fn utf8_decode(bytes: &[u8]) -> Result<(char, usize), String> {
-    let b0 = *bytes.first().ok_or("데이터 없음")?;
+    let b0 = *bytes.first().ok_or(t!("데이터 없음", "no data"))?;
     let n = match b0 {
         0x00..=0x7F => 1,
         0xC2..=0xDF => 2,
         0xE0..=0xEF => 3,
         0xF0..=0xF4 => 4,
-        0x80..=0xBF => return Err("UTF-8 연속 바이트로 시작함".into()),
-        _ => return Err("잘못된 UTF-8 시작 바이트".into()),
+        0x80..=0xBF => return Err(t!("UTF-8 연속 바이트로 시작함", "starts with a UTF-8 continuation byte").into()),
+        _ => return Err(t!("잘못된 UTF-8 시작 바이트", "invalid UTF-8 lead byte").into()),
     };
     if bytes.len() < n {
-        return Err("UTF-8 시퀀스가 잘림".into());
+        return Err(t!("UTF-8 시퀀스가 잘림", "truncated UTF-8 sequence").into());
     }
     match std::str::from_utf8(&bytes[..n]) {
         Ok(s) => Ok((s.chars().next().unwrap(), n)),
-        Err(_) => Err("잘못된 UTF-8 연속 바이트".into()),
+        Err(_) => Err(t!("잘못된 UTF-8 연속 바이트", "invalid UTF-8 continuation byte").into()),
     }
 }
 
@@ -266,15 +266,15 @@ fn leb128(bytes: &[u8], signed: bool) -> Result<(i128, usize), String> {
             return Ok((result, i + 1));
         }
     }
-    Err("LEB128 시퀀스가 끝나지 않음".into())
+    Err(t!("LEB128 시퀀스가 끝나지 않음", "unterminated LEB128 sequence").into())
 }
 
 fn leb128_encode(v: i128, signed: bool) -> Result<Vec<u8>, String> {
     if !signed && v < 0 {
-        return Err("ULEB128은 음수를 나타낼 수 없습니다.".into());
+        return Err(t!("ULEB128은 음수를 나타낼 수 없습니다.", "ULEB128 cannot be negative.").into());
     }
     if v > u64::MAX as i128 || v < i64::MIN as i128 {
-        return Err("64비트 범위를 벗어났습니다.".into());
+        return Err(t!("64비트 범위를 벗어났습니다.", "Out of 64-bit range.").into());
     }
     let mut out = Vec::new();
     let mut v = v;
@@ -291,7 +291,7 @@ fn leb128_encode(v: i128, signed: bool) -> Result<Vec<u8>, String> {
 
 /// 값을 문자열로. 데이터가 모자라거나 해석할 수 없으면 Err.
 pub fn decode(ty: Ty, bytes: &[u8], o: Opts, table: &CharTable, offset: u64) -> Result<String, String> {
-    let short = || "데이터 부족".to_string();
+    let short = || t!("데이터 부족", "not enough data").to_string();
     let need = |n: usize| ordered(bytes, n, Opts { big_endian: o.big_endian && ty.has_byte_order(), ..o }).ok_or_else(short);
     if ty.is_int() {
         let n = ty.width().unwrap();
@@ -321,7 +321,7 @@ pub fn decode(ty: Ty, bytes: &[u8], o: Opts, table: &CharTable, offset: u64) -> 
         Ty::WideChar => {
             let b = need(2)?;
             let u = le_u(&b) as u32;
-            char::from_u32(u).map(|c| c.to_string()).ok_or_else(|| "서로게이트 반쪽".into())
+            char::from_u32(u).map(|c| c.to_string()).ok_or_else(|| t!("서로게이트 반쪽", "surrogate half").into())
         }
         Ty::Utf8 => {
             let (c, _) = utf8_decode(bytes)?;
@@ -340,7 +340,7 @@ pub fn decode(ty: Ty, bytes: &[u8], o: Opts, table: &CharTable, offset: u64) -> 
         Ty::OleTime => {
             let v = f64::from_bits(le_u(&need(8)?));
             if !v.is_finite() || v.abs() > 3_000_000.0 {
-                return Err("범위를 벗어남".into());
+                return Err(t!("범위를 벗어남", "out of range").into());
             }
             // OLE 날짜: 정수부 = 1899-12-30부터 일수, 소수부 = 하루 중 시각(음수일 때도 시각은 절댓값)
             let days = v.trunc() as i64;
@@ -371,7 +371,7 @@ pub fn decode(ty: Ty, bytes: &[u8], o: Opts, table: &CharTable, offset: u64) -> 
         Ty::TimeT64 => {
             let v = le_u(&need(8)?) as i64;
             if !(-62_135_596_800..=253_402_300_799).contains(&v) {
-                return Err("범위를 벗어남".into());
+                return Err(t!("범위를 벗어남", "out of range").into());
             }
             Ok(fmt_unix(v, None))
         }
@@ -421,7 +421,7 @@ fn dos_date_str(v: u16) -> Result<String, String> {
     let m = (v >> 5) & 0x0F;
     let y = (v >> 9) + 1980;
     if d == 0 || m == 0 || m > 12 {
-        return Err("잘못된 DOS 날짜".into());
+        return Err(t!("잘못된 DOS 날짜", "invalid DOS date").into());
     }
     Ok(format!("{y:04}-{m:02}-{d:02}"))
 }
@@ -431,7 +431,7 @@ fn dos_time_str(v: u16) -> Result<String, String> {
     let mi = (v >> 5) & 0x3F;
     let h = v >> 11;
     if h > 23 || mi > 59 || s > 59 {
-        return Err("잘못된 DOS 시각".into());
+        return Err(t!("잘못된 DOS 시각", "invalid DOS time").into());
     }
     Ok(format!("{h:02}:{mi:02}:{s:02}"))
 }
@@ -465,7 +465,7 @@ pub fn encode(ty: Ty, text: &str, o: Opts, table: &CharTable) -> Result<Vec<u8>,
                 Some(r) => (true, r),
                 None => (false, t.strip_prefix('+').unwrap_or(t)),
             };
-            let x = i128::from_str_radix(body.trim_start_matches("0x").trim_start_matches("0X"), 16).map_err(|_| "올바른 16진수가 아닙니다.".to_string())?;
+            let x = i128::from_str_radix(body.trim_start_matches("0x").trim_start_matches("0X"), 16).map_err(|_| t!("올바른 16진수가 아닙니다.", "Not a valid hex number.").to_string())?;
             if neg { -x } else { x }
         } else {
             parse_int(t)?
@@ -479,34 +479,34 @@ pub fn encode(ty: Ty, text: &str, o: Opts, table: &CharTable) -> Result<Vec<u8>,
         // 16진 표시일 때 부호 없는 값을 부호 있는 형식에 넣는 것도 허용(예: Int8에 FF)
         let ok = (lo..=hi).contains(&v) || (o.ints_hex && ty.is_signed() && (0..1i128 << bits).contains(&v));
         if !ok {
-            return Err(format!("범위를 벗어났습니다 ({lo} - {hi})."));
+            return Err(tf!("범위를 벗어났습니다 ({lo} - {hi}).", "Out of range ({lo} - {hi})."));
         }
-        return encode_int(v, n, o.big_endian).ok_or_else(|| "범위를 벗어났습니다.".into());
+        return encode_int(v, n, o.big_endian).ok_or_else(|| t!("범위를 벗어났습니다.", "Out of range.").into());
     }
     match ty {
         Ty::Binary => {
             let s: String = t.chars().filter(|c| !c.is_whitespace()).collect();
             if s.is_empty() || s.len() > 8 || !s.chars().all(|c| c == '0' || c == '1') {
-                return Err("0과 1로 된 최대 8자리 값을 입력하세요.".into());
+                return Err(t!("0과 1로 된 최대 8자리 값을 입력하세요.", "Enter up to 8 digits of 0 and 1.").into());
             }
             Ok(vec![u8::from_str_radix(&s, 2).unwrap()])
         }
         Ty::Leb128 | Ty::ULeb128 => {
-            let v = if o.ints_hex { i128::from_str_radix(t.trim_start_matches("0x"), 16).map_err(|_| "올바른 16진수가 아닙니다.".to_string())? } else { parse_int(t)? };
+            let v = if o.ints_hex { i128::from_str_radix(t.trim_start_matches("0x"), 16).map_err(|_| t!("올바른 16진수가 아닙니다.", "Not a valid hex number.").to_string())? } else { parse_int(t)? };
             leb128_encode(v, ty == Ty::Leb128)
         }
         Ty::AnsiChar => {
             let mut it = text.chars();
             match (it.next(), it.next()) {
-                (Some(c), None) => table.encode(c).map(|b| vec![b]).ok_or_else(|| "이 인코딩에 없는 문자입니다.".into()),
-                _ => Err("문자 하나를 입력하세요.".into()),
+                (Some(c), None) => table.encode(c).map(|b| vec![b]).ok_or_else(|| t!("이 인코딩에 없는 문자입니다.", "This character is not in the selected encoding.").into()),
+                _ => Err(t!("문자 하나를 입력하세요.", "Enter a single character.").into()),
             }
         }
         Ty::WideChar => {
             let mut it = text.chars();
             match (it.next(), it.next()) {
                 (Some(c), None) if c.len_utf16() == 1 => Ok(finish((c as u16).to_le_bytes().to_vec(), ty, o)),
-                _ => Err("BMP 문자 하나를 입력하세요.".into()),
+                _ => Err(t!("BMP 문자 하나를 입력하세요.", "Enter a single BMP character.").into()),
             }
         }
         Ty::Utf8 => {
@@ -516,24 +516,24 @@ pub fn encode(ty: Ty, text: &str, o: Opts, table: &CharTable) -> Result<Vec<u8>,
                     let mut b = [0u8; 4];
                     Ok(c.encode_utf8(&mut b).as_bytes().to_vec())
                 }
-                _ => Err("문자 하나를 입력하세요.".into()),
+                _ => Err(t!("문자 하나를 입력하세요.", "Enter a single character.").into()),
             }
         }
         Ty::Single => {
-            let v: f32 = t.replace(',', ".").parse().map_err(|_| "올바른 실수가 아닙니다.".to_string())?;
+            let v: f32 = t.replace(',', ".").parse().map_err(|_| t!("올바른 실수가 아닙니다.", "Not a valid number.").to_string())?;
             Ok(finish(v.to_le_bytes().to_vec(), ty, o))
         }
         Ty::Double => {
-            let v: f64 = t.replace(',', ".").parse().map_err(|_| "올바른 실수가 아닙니다.".to_string())?;
+            let v: f64 = t.replace(',', ".").parse().map_err(|_| t!("올바른 실수가 아닙니다.", "Not a valid number.").to_string())?;
             Ok(finish(v.to_le_bytes().to_vec(), ty, o))
         }
         Ty::Real48 => {
-            let v: f64 = t.replace(',', ".").parse().map_err(|_| "올바른 실수가 아닙니다.".to_string())?;
-            let b = crate::search::f64_to_real48(v).ok_or_else(|| "Real48로 나타낼 수 없는 값입니다.".to_string())?;
+            let v: f64 = t.replace(',', ".").parse().map_err(|_| t!("올바른 실수가 아닙니다.", "Not a valid number.").to_string())?;
+            let b = crate::search::f64_to_real48(v).ok_or_else(|| t!("Real48로 나타낼 수 없는 값입니다.", "The value cannot be represented as Real48.").to_string())?;
             Ok(finish(b.to_vec(), ty, o))
         }
         Ty::Extended => {
-            let v: f64 = t.replace(',', ".").parse().map_err(|_| "올바른 실수가 아닙니다.".to_string())?;
+            let v: f64 = t.replace(',', ".").parse().map_err(|_| t!("올바른 실수가 아닙니다.", "Not a valid number.").to_string())?;
             Ok(finish(crate::search::f64_to_ext80(v).to_vec(), ty, o))
         }
         Ty::OleTime => {
@@ -545,19 +545,19 @@ pub fn encode(ty: Ty, text: &str, o: Opts, table: &CharTable) -> Result<Vec<u8>,
         }
         Ty::FileTime => {
             let (secs, frac) = parse_datetime(t)?;
-            let v = (secs + FILETIME_EPOCH_DIFF).checked_mul(10_000_000).filter(|v| *v >= 0).ok_or("범위를 벗어났습니다.")? as u64 + frac as u64;
+            let v = (secs + FILETIME_EPOCH_DIFF).checked_mul(10_000_000).filter(|v| *v >= 0).ok_or(t!("범위를 벗어났습니다.", "Out of range."))? as u64 + frac as u64;
             Ok(finish(v.to_le_bytes().to_vec(), ty, o))
         }
         Ty::DosDate => Ok(finish(dos_date_encode(t)?.to_le_bytes().to_vec(), ty, o)),
         Ty::DosTime => Ok(finish(dos_time_encode(t)?.to_le_bytes().to_vec(), ty, o)),
         Ty::DosDateTime => {
-            let (d, tm) = t.split_once(' ').ok_or("형식: YYYY-MM-DD HH:MM:SS")?;
+            let (d, tm) = t.split_once(' ').ok_or(t!("형식: YYYY-MM-DD HH:MM:SS", "Format: YYYY-MM-DD HH:MM:SS"))?;
             let v = ((dos_date_encode(d)? as u32) << 16) | dos_time_encode(tm)? as u32;
             Ok(finish(v.to_le_bytes().to_vec(), ty, o))
         }
         Ty::TimeT32 => {
             let (secs, _) = parse_datetime(t)?;
-            let v = u32::try_from(secs).map_err(|_| "32비트 time_t 범위를 벗어났습니다.")?;
+            let v = u32::try_from(secs).map_err(|_| t!("32비트 time_t 범위를 벗어났습니다.", "Out of 32-bit time_t range."))?;
             Ok(finish(v.to_le_bytes().to_vec(), ty, o))
         }
         Ty::TimeT64 => {
@@ -567,7 +567,7 @@ pub fn encode(ty: Ty, text: &str, o: Opts, table: &CharTable) -> Result<Vec<u8>,
         Ty::Guid => {
             let h: String = t.chars().filter(|c| c.is_ascii_hexdigit()).collect();
             if h.len() != 32 {
-                return Err("GUID 형식: {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}".into());
+                return Err(t!("GUID 형식: {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}", "GUID format: {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}").into());
             }
             let raw = crate::document::parse_hex(&h).unwrap();
             let mut out = raw.clone();
@@ -578,7 +578,7 @@ pub fn encode(ty: Ty, text: &str, o: Opts, table: &CharTable) -> Result<Vec<u8>,
             }
             Ok(out)
         }
-        _ => Err("이 형식은 편집할 수 없습니다.".into()),
+        _ => Err(t!("이 형식은 편집할 수 없습니다.", "This type cannot be edited.").into()),
     }
 }
 
@@ -586,7 +586,7 @@ fn dos_date_encode(s: &str) -> Result<u16, String> {
     let (secs, _) = parse_datetime(s)?;
     let (y, m, d) = civil_from_days(secs.div_euclid(86400));
     if !(1980..=2107).contains(&y) {
-        return Err("DOS 날짜는 1980-2107년만 가능합니다.".into());
+        return Err(t!("DOS 날짜는 1980-2107년만 가능합니다.", "DOS dates only cover 1980-2107.").into());
     }
     Ok((((y - 1980) as u16) << 9) | ((m as u16) << 5) | d as u16)
 }

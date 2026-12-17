@@ -21,9 +21,9 @@ impl NamePattern {
     pub const ALL: [NamePattern; 3] = [NamePattern::Ext000, NamePattern::Ext001, NamePattern::Suffix1];
     pub fn label(self) -> &'static str {
         match self {
-            NamePattern::Ext000 => "이름.000, 이름.001, ...",
-            NamePattern::Ext001 => "이름.001, 이름.002, ...",
-            NamePattern::Suffix1 => "이름_1.확장자, 이름_2.확장자, ...",
+            NamePattern::Ext000 => t!("이름.000, 이름.001, ...", "name.000, name.001, ..."),
+            NamePattern::Ext001 => t!("이름.001, 이름.002, ...", "name.001, name.002, ..."),
+            NamePattern::Suffix1 => t!("이름_1.확장자, 이름_2.확장자, ...", "name_1.ext, name_2.ext, ..."),
         }
     }
     pub fn path(self, base: &Path, i: u64) -> PathBuf {
@@ -47,15 +47,17 @@ impl NamePattern {
 }
 
 /// 부분 파일 크기 프리셋 (이름, 바이트).
-pub const SIZE_PRESETS: [(&str, u64); 7] = [
-    ("3.5\" 플로피 (1.44 MB)", 1_457_664),
+pub fn size_presets() -> [(&'static str, u64); 7] {
+    [
+    (t!("3.5\" 플로피 (1.44 MB)", "3.5\" floppy (1.44 MB)"), 1_457_664),
     ("Zip 100 MB", 100_431_872),
     ("CD 650 MB", 681_984_000),
     ("CD 700 MB", 737_280_000),
-    ("FAT32 최대 (4 GB - 1)", 4_294_967_295),
+    (t!("FAT32 최대 (4 GB - 1)", "FAT32 maximum (4 GB - 1)"), 4_294_967_295),
     ("DVD 4.7 GB", 4_700_372_992),
     ("DVD DL 8.5 GB", 8_543_666_176),
-];
+    ]
+}
 
 /// 안전 삭제 방식.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,7 +113,7 @@ pub enum FileOp {
 impl FileOp {
     pub fn split(src: &Path, base: &Path, pattern: NamePattern, size: u64) -> io::Result<Self> {
         if size == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "부분 파일 크기는 0보다 커야 합니다."));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, t!("부분 파일 크기는 0보다 커야 합니다.", "The part size must be greater than 0.")));
         }
         let f = File::open(src)?;
         let total = f.metadata()?.len();
@@ -119,7 +121,7 @@ impl FileOp {
         let parts = total.div_ceil(size).max(1);
         for i in 0..parts {
             if pattern.path(base, i) == src {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "부분 파일 이름이 원본 파일과 같습니다."));
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, t!("부분 파일 이름이 원본 파일과 같습니다.", "A part name is the same as the source file.")));
             }
         }
         Ok(FileOp::Split { src: f, base: base.to_path_buf(), pattern, part: 0, size, pos: 0, total, out: None, created: Vec::new() })
@@ -127,12 +129,12 @@ impl FileOp {
 
     pub fn concat(inputs: Vec<PathBuf>, out_path: &Path) -> io::Result<Self> {
         if inputs.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "연결할 파일이 없습니다."));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, t!("연결할 파일이 없습니다.", "No files to concatenate.")));
         }
         let mut total = 0;
         for p in &inputs {
             if same_file(p, out_path) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("출력 파일이 입력 목록에 있습니다: {}", p.display())));
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, tf!("출력 파일이 입력 목록에 있습니다: {}", "The output file is in the input list: {}", p.display())));
             }
             total += std::fs::metadata(p)?.len();
         }
@@ -146,7 +148,7 @@ impl FileOp {
         for p in &files {
             let m = std::fs::symlink_metadata(p)?;
             if m.is_dir() {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("폴더는 삭제할 수 없습니다: {}", p.display())));
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, tf!("폴더는 삭제할 수 없습니다: {}", "Folders cannot be shredded: {}", p.display())));
             }
             // 링크는 대상이 아니라 링크 자체만 지운다
             if !m.file_type().is_symlink() {
@@ -158,9 +160,9 @@ impl FileOp {
 
     pub fn label(&self) -> &'static str {
         match self {
-            FileOp::Split { .. } => "파일 분할 중",
-            FileOp::Concat { .. } => "파일 연결 중",
-            FileOp::Shred { .. } => "안전하게 삭제 중",
+            FileOp::Split { .. } => t!("파일 분할 중", "Splitting file"),
+            FileOp::Concat { .. } => t!("파일 연결 중", "Concatenating files"),
+            FileOp::Shred { .. } => t!("안전하게 삭제 중", "Shredding"),
         }
     }
 
@@ -180,7 +182,7 @@ impl FileOp {
             match self {
                 FileOp::Split { src, base, pattern, part, size, pos, total, out, created } => {
                     if *pos >= *total && out.is_none() && !(created.is_empty() && *total == 0) {
-                        return Ok(Some(format!("{}개 파일로 분할했습니다.", created.len())));
+                        return Ok(Some(tf!("{}개 파일로 분할했습니다.", "Split into {} files.", created.len())));
                     }
                     if out.is_none() {
                         let p = pattern.path(base, *part);
@@ -200,7 +202,7 @@ impl FileOp {
                     if *written >= *size || *pos >= *total {
                         out.take().unwrap().0.sync_all()?;
                         if *pos >= *total {
-                            return Ok(Some(format!("{}개 파일로 분할했습니다.", created.len())));
+                            return Ok(Some(tf!("{}개 파일로 분할했습니다.", "Split into {} files.", created.len())));
                         }
                     }
                 }
@@ -208,7 +210,7 @@ impl FileOp {
                     if cur.is_none() {
                         if *idx >= inputs.len() {
                             out.sync_all()?;
-                            return Ok(Some(format!("{}개 파일을 {}(으)로 연결했습니다.", inputs.len(), out_path.display())));
+                            return Ok(Some(tf!("{}개 파일을 {}(으)로 연결했습니다.", "Concatenated {} files into {}.", inputs.len(), out_path.display())));
                         }
                         *cur = Some(File::open(&inputs[*idx])?);
                         *idx += 1;
@@ -225,7 +227,7 @@ impl FileOp {
                 FileOp::Shred { files, idx, passes, pass, file, pos, rng, done_bytes, deleted, .. } => {
                     if file.is_none() {
                         if *idx >= files.len() {
-                            return Ok(Some(format!("{}개 파일을 안전하게 삭제했습니다.", deleted.len())));
+                            return Ok(Some(tf!("{}개 파일을 안전하게 삭제했습니다.", "Shredded {} files.", deleted.len())));
                         }
                         let p = &files[*idx];
                         let meta = std::fs::symlink_metadata(p)?;

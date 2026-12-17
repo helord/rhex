@@ -17,11 +17,13 @@ pub struct Config {
     pub disk_ro_default: bool,
     pub ram_fold: bool,
     pub recent_images: Vec<(PathBuf, u32)>,
+    /// UI language; None = follow Windows
+    pub lang: Option<crate::i18n::Lang>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { view: ViewSettings::default(), recent: Vec::new(), make_backup: false, confirm_resize: false, dark: false, export: crate::export::Opts::default(), disk_write_warn: true, disk_ro_default: true, ram_fold: true, recent_images: Vec::new() }
+        Self { view: ViewSettings::default(), recent: Vec::new(), make_backup: false, confirm_resize: false, dark: false, export: crate::export::Opts::default(), disk_write_warn: true, disk_ro_default: true, ram_fold: true, recent_images: Vec::new(), lang: None }
     }
 }
 
@@ -100,6 +102,7 @@ impl Config {
         c.disk_write_warn = map.get("disk_write_warn") != Some(&"0");
         c.disk_ro_default = map.get("disk_ro_default") != Some(&"0");
         c.ram_fold = map.get("ram_fold") != Some(&"0");
+        c.lang = map.get("lang").and_then(|s| crate::i18n::Lang::from_key(s));
         c
     }
 
@@ -145,7 +148,13 @@ impl Config {
             s += &format!("recent_image{i}={sz}|{}\n", r.display());
         }
         s += &format!("disk_write_warn={}\ndisk_ro_default={}\nram_fold={}\n", b(self.disk_write_warn), b(self.disk_ro_default), b(self.ram_fold));
+        s += &format!("lang={}\n", self.lang.map(|l| l.key()).unwrap_or("auto"));
         let _ = std::fs::write(p, s);
+    }
+
+    /// Apply the configured language (or the Windows UI language).
+    pub fn apply_lang(&self) {
+        crate::i18n::set(self.lang.unwrap_or_else(crate::i18n::system_default));
     }
 
     pub fn push_recent_image(&mut self, p: PathBuf, sector: u32) {

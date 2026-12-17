@@ -54,10 +54,10 @@ pub fn choose(has_selection: bool) -> Result<Option<Printer>, String> {
     }
     if ok == 0 {
         let err = unsafe { CommDlgExtendedError() };
-        return if err == 0 { Ok(None) } else { Err(format!("인쇄 대화상자 오류 (코드 {err:X})")) };
+        return if err == 0 { Ok(None) } else { Err(tf!("인쇄 대화상자 오류 (코드 {err:X})", "Print dialog error (code {err:X})")) };
     }
     if pd.hDC.is_null() {
-        return Err("프린터 장치를 열 수 없습니다.".into());
+        return Err(t!("프린터 장치를 열 수 없습니다.", "Cannot open the printer device.").into());
     }
     Ok(Some(Printer {
         hdc: pd.hDC,
@@ -122,7 +122,7 @@ impl Printer {
             if StartDocW(hdc, &di) <= 0 {
                 SelectObject(hdc, old);
                 DeleteObject(font as HGDIOBJ);
-                return Err("인쇄를 시작할 수 없습니다.".into());
+                return Err(t!("인쇄를 시작할 수 없습니다.", "Cannot start printing.").into());
             }
             let text = |x: i32, y: i32, s: &str, color: u32| {
                 let w: Vec<u16> = s.encode_utf16().collect();
@@ -137,7 +137,7 @@ impl Printer {
                     AbortDoc(hdc);
                     SelectObject(hdc, old);
                     DeleteObject(font as HGDIOBJ);
-                    return Err("페이지를 시작할 수 없습니다.".into());
+                    return Err(t!("페이지를 시작할 수 없습니다.", "Cannot start a page.").into());
                 }
                 // StartPage가 장치 문맥을 초기화할 수 있으므로 글꼴을 다시 고른다
                 SelectObject(hdc, font as HGDIOBJ);

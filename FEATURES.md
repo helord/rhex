@@ -13,6 +13,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - Phase 2 – find & replace, data inspector, checksums, statistics, file compare: done
 - Phase 3 – import/export, copy as code, printing, file split/concatenate/shred: done
 - Phase 4 – disk editor, disk images, disk cloning, RAM (process memory) editor: done (disk writes verified on a temporary VHD)
+- Phase 5 – English UI, options dialog, character filter, remaining editor behaviors: in progress
 
 ## A. Core hex editor
 
@@ -157,7 +158,7 @@ Protected processes (PPL) and anti-cheat protected games are out of scope: no ke
 - [ ] Dockable panels
 - [~] Elevation when needed  ("Restart as administrator" button; you confirm the UAC prompt)
 - [x] Open files from the command line
-- [ ] Multiple languages (UI is Korean only right now; English is planned)
+- [x] Multiple languages: English and Korean (follows the Windows UI language, switch in View → Language)
 - [ ] Installer / portable package
 - [ ] Update check
 - [x] About dialog

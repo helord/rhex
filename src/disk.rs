@@ -25,11 +25,11 @@ pub enum DiskKind {
 impl DiskKind {
     pub fn label(self) -> &'static str {
         match self {
-            DiskKind::Logical => "논리 디스크",
-            DiskKind::Removable => "이동식 디스크",
-            DiskKind::Floppy => "플로피 디스크",
-            DiskKind::Optical => "광 디스크",
-            DiskKind::Physical => "물리 디스크",
+            DiskKind::Logical => t!("논리 디스크", "Logical disks"),
+            DiskKind::Removable => t!("이동식 디스크", "Removable disk"),
+            DiskKind::Floppy => t!("플로피 디스크", "Floppy disk"),
+            DiskKind::Optical => t!("광 디스크", "Optical disk"),
+            DiskKind::Physical => t!("물리 디스크", "Physical disks"),
         }
     }
 }
@@ -194,7 +194,7 @@ pub fn list() -> Vec<DiskInfo> {
                 misses = 0;
                 let h = Handle(h);
                 let (size, sector) = geometry(h.0).map(|(s, b)| (Some(s), b)).unwrap_or((None, 512));
-                out.push(DiskInfo { name: format!("디스크 {i}"), path, kind: DiskKind::Physical, size, sector, hw: hardware_id(h.0), fs: String::new(), system: sys_disks.contains(&i) });
+                out.push(DiskInfo { name: tf!("디스크 {i}", "Disk {i}"), path, kind: DiskKind::Physical, size, sector, hw: hardware_id(h.0), fs: String::new(), system: sys_disks.contains(&i) });
             }
             Err(_) => {
                 misses += 1;
@@ -259,8 +259,8 @@ impl DiskSource {
     pub fn open(path: &str, readonly: bool) -> io::Result<Self> {
         let access = if readonly { GENERIC_READ } else { GENERIC_READ | GENERIC_WRITE };
         let h = open_raw(path, access, FILE_FLAG_NO_BUFFERING).map_err(|e| {
-            let hint = if e.raw_os_error() == Some(5) { " (디스크를 열려면 관리자 권한이 필요합니다.)" } else { "" };
-            io::Error::new(e.kind(), format!("{path}을(를) 열 수 없습니다: {e}{hint}"))
+            let hint = if e.raw_os_error() == Some(5) { t!(" (디스크를 열려면 관리자 권한이 필요합니다.)", " (Administrator rights are needed to open disks.)") } else { "" };
+            io::Error::new(e.kind(), tf!("{path}을(를) 열 수 없습니다: {e}{hint}", "Cannot open {path}: {e}{hint}"))
         })?;
         let device = path.starts_with("\\\\.\\");
         let (len, sector) = if device {
@@ -322,7 +322,7 @@ impl DiskSource {
                 return Err(io::Error::last_os_error());
             }
             if put as usize != buf.len() {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "일부만 써졌습니다."));
+                return Err(io::Error::new(io::ErrorKind::WriteZero, t!("일부만 써졌습니다.", "Only part of the data was written.")));
             }
             Ok(())
         }
@@ -384,7 +384,7 @@ impl DiskSource {
             ctl(FSCTL_DISMOUNT_VOLUME, &mut ret);
             return Ok(());
         }
-        Err(io::Error::new(io::ErrorKind::ResourceBusy, format!("볼륨을 잠글 수 없습니다. 열려 있는 파일이나 프로그램을 닫고 다시 시도하세요. ({})", io::Error::last_os_error())))
+        Err(io::Error::new(io::ErrorKind::ResourceBusy, tf!("볼륨을 잠글 수 없습니다. 열려 있는 파일이나 프로그램을 닫고 다시 시도하세요. ({})", "Cannot lock the volume. Close open files or programs and try again. ({})", io::Error::last_os_error())))
     }
 }
 
@@ -435,10 +435,10 @@ impl DataSource for DiskSource {
 
     fn begin_write(&mut self) -> io::Result<()> {
         if self.readonly {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "읽기 전용으로 열린 디스크입니다."));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, t!("읽기 전용으로 열린 디스크입니다.", "The disk was opened read-only.")));
         }
         if self.system {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Windows가 설치된 디스크(또는 볼륨)에는 쓸 수 없습니다."));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, t!("Windows가 설치된 디스크(또는 볼륨)에는 쓸 수 없습니다.", "Cannot write to the disk (or volume) Windows is installed on.")));
         }
         if self.is_volume {
             Self::lock_volume(self.h)?;
@@ -479,11 +479,11 @@ impl DataSource for DiskSource {
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         if self.readonly {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "읽기 전용으로 열린 디스크입니다."));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, t!("읽기 전용으로 열린 디스크입니다.", "The disk was opened read-only.")));
         }
         let end = offset + data.len() as u64;
         if end > self.len {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "디스크 끝을 넘어 쓸 수 없습니다."));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, t!("디스크 끝을 넘어 쓸 수 없습니다.", "Cannot write past the end of the disk.")));
         }
         // 섹터 단위로 읽고-고치고-쓰기 (1 MiB씩)
         let a = offset / self.unit * self.unit;
@@ -495,7 +495,7 @@ impl DataSource for DiskSource {
             let mut ab = AlignedBuf::new(n);
             let got = self.raw_read(pos, ab.as_mut())?;
             if got < n && pos + (got as u64) < self.len.min(pos + n as u64) {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "섹터를 읽을 수 없습니다."));
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, t!("섹터를 읽을 수 없습니다.", "Cannot read the sector.")));
             }
             // 이 조각에 들어갈 새 데이터
             let (cs, ce) = (pos.max(offset), (pos + n as u64).min(end));
@@ -553,7 +553,7 @@ impl CloneJob {
         let (dst_disk, dst_file) = if dst_path.starts_with("\\\\.\\") {
             let mut d = DiskSource::open(dst_path, false)?;
             if d.len() < total {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("대상({} 바이트)이 원본({} 바이트)보다 작습니다.", d.len(), total)));
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, tf!("대상({} 바이트)이 원본({} 바이트)보다 작습니다.", "The target ({} bytes) is smaller than the source ({} bytes).", d.len(), total)));
             }
             d.begin_write()?;
             (Some(d), None)

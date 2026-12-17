@@ -34,7 +34,7 @@ pub trait DataSource {
     }
     /// 원본에 직접 쓴다(크기 고정 소스의 저장).
     fn write_at(&mut self, _offset: u64, _data: &[u8]) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "이 데이터 소스에는 쓸 수 없습니다."))
+        Err(io::Error::new(io::ErrorKind::Unsupported, t!("이 데이터 소스에는 쓸 수 없습니다.", "This data source cannot be written.")))
     }
     /// 쓰기 전에 준비(볼륨 잠금 등), 쓰기 후 정리.
     fn begin_write(&mut self) -> io::Result<()> {

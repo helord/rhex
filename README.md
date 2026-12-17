@@ -83,7 +83,7 @@ Protected processes (PPL) and games with anti-cheat protection are intentionally
 
 ## Language
 
-The user interface is currently in **Korean**. An English translation is planned (see [FEATURES.md](FEATURES.md)).
+The user interface is available in **English** and **Korean**. rhex follows the Windows display language by default; switch it any time in **View → Language**.
 
 ## Tests
 
