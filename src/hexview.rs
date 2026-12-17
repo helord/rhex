@@ -2,6 +2,7 @@
 
 use crate::document::{Column, Document};
 use crate::encoding::{CharTable, Encoding};
+use crate::options::Palette;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,42 +98,53 @@ struct Colors {
     text: Color32,
     alt: Color32,
     offset: Color32,
+    offset_bg: Color32,
     modified: Color32,
+    mod_bg: Color32,
     sel_bg: Color32,
     sel_text: Color32,
     header: Color32,
     caret: Color32,
+    mod_bold: bool,
+    mod_italic: bool,
+    mod_underline: bool,
 }
 
-fn colors(ui: &Ui) -> Colors {
-    let dark = ui.visuals().dark_mode;
-    if dark {
-        Colors {
-            bg: Color32::from_rgb(30, 30, 30),
-            text: Color32::from_rgb(220, 220, 220),
-            alt: Color32::from_rgb(120, 170, 255),
-            offset: Color32::from_rgb(150, 150, 150),
-            modified: Color32::from_rgb(255, 90, 90),
-            sel_bg: Color32::from_rgb(38, 79, 120),
-            sel_text: Color32::WHITE,
-            header: Color32::from_rgb(150, 150, 150),
-            caret: Color32::WHITE,
-        }
-    } else {
-        Colors {
-            bg: Color32::WHITE,
-            text: Color32::BLACK,
-            alt: Color32::from_rgb(0, 0, 191),
-            offset: Color32::from_rgb(0, 0, 191),
-            modified: Color32::from_rgb(255, 0, 0),
-            sel_bg: Color32::from_rgb(0, 120, 215),
-            sel_text: Color32::WHITE,
-            header: Color32::from_rgb(0, 0, 191),
-            caret: Color32::BLACK,
-        }
+fn colors(p: &Palette) -> Colors {
+    Colors {
+        bg: p.data_bg,
+        text: p.data_fg,
+        alt: p.odd_fg,
+        offset: p.offset_fg,
+        offset_bg: p.offset_bg,
+        modified: p.mod_fg,
+        mod_bg: p.mod_bg,
+        sel_bg: p.sel_bg,
+        sel_text: p.sel_fg,
+        header: p.offset_fg,
+        caret: p.data_fg,
+        mod_bold: p.mod_bold,
+        mod_italic: p.mod_italic,
+        mod_underline: p.mod_underline,
     }
 }
 
+/// Text of a modified byte, drawn with the configured style (bold is drawn twice, 1 px apart).
+fn styled_text(painter: &egui::Painter, pos: Pos2, s: String, font: &FontId, fg: Color32, c: &Colors, w: f32, rh: f32) {
+    let galley = if c.mod_italic {
+        let fmt = egui::TextFormat { font_id: font.clone(), color: fg, italics: true, ..Default::default() };
+        painter.layout_job(egui::text::LayoutJob::single_section(s, fmt))
+    } else {
+        painter.layout_no_wrap(s, font.clone(), fg)
+    };
+    if c.mod_bold {
+        painter.galley(pos + Vec2::new(1.0, 0.0), galley.clone(), fg);
+    }
+    painter.galley(pos, galley, fg);
+    if c.mod_underline {
+        painter.hline(pos.x..=pos.x + w, pos.y + rh - 2.0, Stroke::new(1.0, fg));
+    }
+}
 /// 한 프레임의 배치 정보.
 struct Layout {
     cw: f32,
@@ -255,9 +267,9 @@ fn fit_bpr(width: f32, cw: f32, off_chars: usize, group: usize, mode: DisplayMod
     best
 }
 
-pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, table: &CharTable, focused: bool) -> Vec<ViewAction> {
+pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette, table: &CharTable, focused: bool) -> Vec<ViewAction> {
     let mut actions = Vec::new();
-    let c = colors(ui);
+    let c = colors(pal);
     let font = FontId::monospace(view.font_size);
     let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
     let rh = (view.font_size * 1.35).round();
@@ -591,6 +603,11 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
     let left = area.min.x + 6.0;
     let cw = lay.cw;
     let bpr = lay.bpr;
+    if c.offset_bg != c.bg {
+        let off_right = left + (lay.off_digits + 1) as f32 * cw;
+        painter.rect_filled(Rect::from_min_max(area.min, Pos2::new(off_right, area.max.y)), CornerRadius::ZERO, c.offset_bg);
+        painter.rect_filled(Rect::from_min_max(area.min, Pos2::new(area.max.x, area.min.y + lay.rh + 2.0)), CornerRadius::ZERO, c.offset_bg);
+    }
 
     // 머리글
     let hy = area.min.y + 2.0;
@@ -688,7 +705,14 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                 }
                 let s = if unread[idx] { "??".to_string() } else if view.upper_hex { format!("{b:02X}") } else { format!("{b:02x}") };
                 if !undef[idx] {
-                    painter.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, s, font.clone(), fg);
+                    if modified[idx] && !selected {
+                        if c.mod_bg != Color32::TRANSPARENT {
+                            painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(2.0 * cw, lay.rh)), CornerRadius::ZERO, c.mod_bg);
+                        }
+                        styled_text(&painter, Pos2::new(x, y), s, font, fg, c, 2.0 * cw, lay.rh);
+                    } else {
+                        painter.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, s, font.clone(), fg);
+                    }
                 }
             }
             if lay.text_x.is_some() {
@@ -699,7 +723,14 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                 let fg = if selected { c.sel_text } else if modified[idx] { c.modified } else { c.text };
                 if !undef[idx] {
                     let ch = if unread[idx] { '?' } else { table.display(b) };
-                    painter.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, ch.to_string(), font.clone(), fg);
+                    if modified[idx] && !selected {
+                        if c.mod_bg != Color32::TRANSPARENT {
+                            painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(cw, lay.rh)), CornerRadius::ZERO, c.mod_bg);
+                        }
+                        styled_text(&painter, Pos2::new(x, y), ch.to_string(), font, fg, c, cw, lay.rh);
+                    } else {
+                        painter.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, ch.to_string(), font.clone(), fg);
+                    }
                 }
             }
         }

@@ -8,6 +8,7 @@ use egui::{Button, Key, KeyboardShortcut, Modifiers, Ui};
 use std::path::PathBuf;
 
 mod devices;
+mod options;
 mod fileio;
 mod tools;
 use tools::Tools;
@@ -108,6 +109,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         let cfg = Config::load();
         cfg.apply_lang();
+        crate::setup_fonts(&cc.egui_ctx, &cfg.font_name);
         cc.egui_ctx.set_visuals(if cfg.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         let mut app = Self {
             docs: Vec::new(),
@@ -844,6 +846,11 @@ impl App {
                 if ui.checkbox(&mut self.cfg.make_backup, t!("저장할 때 백업 파일(.bak) 만들기", "Create backup (.bak) when saving")).changed() {
                     self.cfg.save();
                 }
+                ui.separator();
+                if ui.button(t!("설정...", "Options...")).clicked() {
+                    ui.close();
+                    self.open_options(None);
+                }
             });
 
             ui.menu_button(t!("창", "Window"), |ui| {
@@ -1283,7 +1290,7 @@ impl eframe::App for App {
         }
 
         let modal_open = self.pending.is_some() || self.message.is_some();
-        if !modal_open && self.tools.prompt.is_none() {
+        if !modal_open && self.tools.prompt.is_none() && !self.tools.opts.is_open() {
             self.shortcuts(&ctx);
             self.tools_shortcuts(&ctx);
         }
@@ -1323,7 +1330,7 @@ impl eframe::App for App {
             if let Some(acts) = self.compare_view(ui, !dialogs_open) {
                 actions = acts;
             } else if let Some(d) = self.docs.get_mut(self.active) {
-                actions = hexview::show(ui, d, &self.cfg.view, &self.table, !dialogs_open);
+                actions = hexview::show(ui, d, &self.cfg.view, self.cfg.palette(), &self.table, !dialogs_open);
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(t!("파일을 열거나 여기로 끌어다 놓으세요.  (Ctrl+O 열기, Ctrl+N 새로 만들기)", "Open a file or drop it here.  (Ctrl+O open, Ctrl+N new)"));
@@ -1344,6 +1351,7 @@ impl eframe::App for App {
         self.tool_dialogs(&ctx);
         self.fileio_dialogs(&ctx);
         self.device_dialogs(&ctx);
+        self.options_dialog(&ctx);
         if self.quit_now {
             self.allow_exit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

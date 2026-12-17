@@ -24,7 +24,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - [x] Nibble-wise hex input, character input in the text column
 - [x] Unlimited undo / redo (Ctrl+Z / Ctrl+Shift+Z)
 - [x] Modified bytes highlighted
-- [~] Alternating hex column colors  (colors not configurable yet)
+- [x] Alternating hex column colors (configurable in Options → Format)
 - [x] Ghost caret in the inactive column
 - [x] Mouse, Shift and keyboard selection, select all (Ctrl+A)
 - [~] Undefined sections (from Intel Hex / S-Record gaps): shown, deleted, overwritten, with undo  (not auto-folded yet; saved as zeros)
@@ -140,17 +140,18 @@ Protected processes (PPL) and anti-cheat protected games are out of scope: no ke
 - [x] File concatenate: ordered file list, output file
 - [x] File shredder: zero pass, DoD method, random passes; closes open documents first
 - [x] Disk clone
-- [ ] Options dialog (see L)
+- [x] Options dialog (see L)
 
 ## L. Options
 
-- [~] General: disk write warning (done); other confirmations not yet
+- [x] General: notifications (disk write access, file size change, filtered text warnings), theme, language
 - [x] Safety: open disks read-only by default, make .bak backup files
 - [ ] Explorer context menu integration
 - [ ] Misc: maximize on start, multiple instances, settings location
-- [ ] Formatting: per-element colors, font styles, font choice
-- [~] View settings  (in the View menu instead of a dialog)
-- [~] Export settings  ("Export settings…" in the Export menu)
+- [x] Formatting: per-element colors (offset, data, odd columns, selection, modified data) for light and dark themes, bold / italic / underline for modified data, any installed fixed-width font, live preview
+- [x] View settings: bytes per row, fit to window, byte grouping, character set, offset base, hex letter case
+- [x] Data inspector settings: choose, reorder and rename the shown data types
+- [x] Export settings
 
 ## M. Application
 

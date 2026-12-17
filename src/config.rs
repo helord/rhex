@@ -2,6 +2,7 @@
 
 use crate::encoding::Encoding;
 use crate::hexview::{DisplayMode, OffsetBase, ViewSettings};
+use crate::options::{default_insp_items, insp_parse, insp_to_string, InspItem, Palette};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -19,11 +20,18 @@ pub struct Config {
     pub recent_images: Vec<(PathBuf, u32)>,
     /// UI language; None = follow Windows
     pub lang: Option<crate::i18n::Lang>,
+    pub pal_light: Palette,
+    pub pal_dark: Palette,
+    /// Editor font family; empty = Consolas
+    pub font_name: String,
+    pub insp_items: Vec<InspItem>,
+    pub warn_filtered_clip: bool,
+    pub warn_filtered_sel: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { view: ViewSettings::default(), recent: Vec::new(), make_backup: false, confirm_resize: false, dark: false, export: crate::export::Opts::default(), disk_write_warn: true, disk_ro_default: true, ram_fold: true, recent_images: Vec::new(), lang: None }
+        Self { view: ViewSettings::default(), recent: Vec::new(), make_backup: false, confirm_resize: false, dark: false, export: crate::export::Opts::default(), disk_write_warn: true, disk_ro_default: true, ram_fold: true, recent_images: Vec::new(), lang: None, pal_light: Palette::light(), pal_dark: Palette::dark(), font_name: String::new(), insp_items: default_insp_items(), warn_filtered_clip: true, warn_filtered_sel: true }
     }
 }
 
@@ -103,6 +111,18 @@ impl Config {
         c.disk_ro_default = map.get("disk_ro_default") != Some(&"0");
         c.ram_fold = map.get("ram_fold") != Some(&"0");
         c.lang = map.get("lang").and_then(|s| crate::i18n::Lang::from_key(s));
+        if let Some(p) = map.get("colors_light") {
+            c.pal_light = Palette::parse(p, Palette::light());
+        }
+        if let Some(p) = map.get("colors_dark") {
+            c.pal_dark = Palette::parse(p, Palette::dark());
+        }
+        c.font_name = map.get("font").map(|s| s.to_string()).unwrap_or_default();
+        if let Some(s) = map.get("inspector_types") {
+            c.insp_items = insp_parse(s);
+        }
+        c.warn_filtered_clip = map.get("warn_filtered_clip") != Some(&"0");
+        c.warn_filtered_sel = map.get("warn_filtered_sel") != Some(&"0");
         c
     }
 
@@ -149,12 +169,20 @@ impl Config {
         }
         s += &format!("disk_write_warn={}\ndisk_ro_default={}\nram_fold={}\n", b(self.disk_write_warn), b(self.disk_ro_default), b(self.ram_fold));
         s += &format!("lang={}\n", self.lang.map(|l| l.key()).unwrap_or("auto"));
+        s += &format!("colors_light={}\ncolors_dark={}\nfont={}\n", self.pal_light.to_string(), self.pal_dark.to_string(), self.font_name);
+        s += &format!("inspector_types={}\n", insp_to_string(&self.insp_items));
+        s += &format!("warn_filtered_clip={}\nwarn_filtered_sel={}\n", b(self.warn_filtered_clip), b(self.warn_filtered_sel));
         let _ = std::fs::write(p, s);
     }
 
     /// Apply the configured language (or the Windows UI language).
     pub fn apply_lang(&self) {
         crate::i18n::set(self.lang.unwrap_or_else(crate::i18n::system_default));
+    }
+
+    /// Editor colors of the current theme.
+    pub fn palette(&self) -> &Palette {
+        if self.dark { &self.pal_dark } else { &self.pal_light }
     }
 
     pub fn push_recent_image(&mut self, p: PathBuf, sector: u32) {

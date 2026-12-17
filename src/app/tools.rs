@@ -132,6 +132,7 @@ pub struct Tools {
     pub prompt: Option<ReplacePrompt>,
     pub io: super::fileio::FileIoUi,
     pub dev: super::devices::DevicesUi,
+    pub opts: super::options::OptionsUi,
 }
 
 impl Default for Tools {
@@ -156,13 +157,14 @@ impl Default for Tools {
             prompt: None,
             io: Default::default(),
             dev: Default::default(),
+            opts: Default::default(),
         }
     }
 }
 
 impl Tools {
     pub fn any_dialog_open(&self) -> bool {
-        self.search.open || self.checksum.open || self.compare.open || self.prompt.is_some() || self.insp_edit.is_some() || self.io.split.open || self.io.concat.open || self.io.shred.open || self.io.export_settings || self.dev.any_open()
+        self.search.open || self.checksum.open || self.compare.open || self.prompt.is_some() || self.insp_edit.is_some() || self.io.split.open || self.io.concat.open || self.io.shred.open || self.io.export_settings || self.dev.any_open() || self.opts.is_open()
     }
 
     /// 문서가 닫힐 때 그 문서를 가리키는 상태를 정리한다.
@@ -704,9 +706,10 @@ impl App {
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Grid::new("insp").num_columns(2).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-                for ty in Ty::ALL {
+                for item in self.cfg.insp_items.iter().filter(|i| i.show) {
+                    let ty = item.ty;
                     let sel = t.insp_sel == Some(ty);
-                    let name_r = ui.selectable_label(sel, ty.name());
+                    let name_r = ui.selectable_label(sel, item.label());
                     if name_r.clicked() {
                         t.insp_sel = Some(ty);
                     }
@@ -961,7 +964,7 @@ impl App {
             let body = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.min.y + 20.0), rect.max);
             ui.painter().text(header.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, format!("{} {}", if k == fidx { "▶" } else { " " }, title), egui::FontId::proportional(13.0), ui.visuals().text_color());
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("cmp", k)));
-            let acts = hexview::show(&mut child, &mut self.docs[idx], &self.cfg.view, &self.table, focused && k == fidx);
+            let acts = hexview::show(&mut child, &mut self.docs[idx], &self.cfg.view, self.cfg.palette(), &self.table, focused && k == fidx);
             if k == fidx {
                 self.active = idx;
                 out = acts;

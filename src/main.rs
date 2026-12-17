@@ -15,14 +15,15 @@ mod print;
 mod ram;
 mod hexview;
 mod inspector;
+mod options;
 mod search;
 mod source;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Windows 글꼴 폴더에서 한글 UI 글꼴(맑은 고딕)과 고정폭 글꼴(Consolas)을 불러온다.
-fn setup_fonts(ctx: &egui::Context) {
+/// Windows 글꼴 폴더에서 한글 UI 글꼴(맑은 고딕)과 고정폭 글꼴(기본 Consolas, 설정에서 고른 글꼴)을 불러온다.
+pub fn setup_fonts(ctx: &egui::Context, editor_font: &str) {
     let mut fonts = egui::FontDefinitions::default();
     let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
     let mut load = |name: &str, file: &str| -> bool {
@@ -43,6 +44,16 @@ fn setup_fonts(ctx: &egui::Context) {
     if consolas {
         fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "consolas".to_owned());
     }
+    if !editor_font.is_empty() && editor_font != "Consolas" {
+        if let Some(f) = options::monospace_fonts().into_iter().find(|f| f.family == editor_font) {
+            if let Ok(data) = std::fs::read(&f.path) {
+                let mut fd = egui::FontData::from_owned(data);
+                fd.index = f.index;
+                fonts.font_data.insert("editor".to_owned(), Arc::new(fd));
+                fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "editor".to_owned());
+            }
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -56,7 +67,6 @@ fn main() -> eframe::Result {
         "rhex",
         options,
         Box::new(move |cc| {
-            setup_fonts(&cc.egui_ctx);
             Ok(Box::new(app::App::new(cc, files)))
         }),
     )
