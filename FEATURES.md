@@ -19,7 +19,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 
 - [x] Offset / hex / text columns
 - [x] Opens files of any size instantly (over 4 GB, reads only what is shown)
-- [~] Shares files safely with other programs  (opened with read/write/delete sharing, handle released on save; automatic release when idle is not done yet)
+- [x] Shares files safely with other programs  (opened with read/write/delete sharing, handle released on save and after a few seconds idle)
 - [x] Overwrite / insert mode (Insert key)
 - [x] Nibble-wise hex input, character input in the text column
 - [x] Unlimited undo / redo (Ctrl+Z / Ctrl+Shift+Z)
@@ -83,7 +83,9 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - [x] Refresh (F5)
 - [x] Tool panels: data inspector, checksums, search results, memory sections
 - [x] Cycle tool windows (Alt+F7 / Alt+Shift+F7): data inspector, results and memory sections get the keyboard (arrows, Enter to edit / jump, Esc back to the editor)
-- [ ] Toolbar customization
+- [x] Toolbars: Standard (file, edit, find, devices) and Format (bytes per row, grouping, display mode, character set, offset base)
+- [x] Toolbar customization: choose buttons and their order (View > Toolbars > Customize)
+- [~] Toolbar lock  (toolbars are fixed below the menu and cannot be dragged, so there is nothing to lock)
 
 ## F. Export formats
 
@@ -113,7 +115,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - [x] Pointer links: "go to" next to integer rows (signed = relative, unsigned = absolute)
 - [x] Array navigation: first / previous / next / last element
 - [x] Settings: choose, reorder and rename types
-- [ ] Plugin DLL interface
+- [x] Data inspector plugins: HxD plugin framework compatible DLLs in a `Plugins` folder next to rhex.exe (64-bit DLLs; reload button in the inspector)
 
 ## I. Disk editor
 
@@ -147,8 +149,8 @@ Protected processes (PPL) and anti-cheat protected games are out of scope: no ke
 
 - [x] General: notifications (disk write access, file size change, filtered text warnings), theme, language
 - [x] Safety: open disks read-only by default, make .bak backup files
-- [ ] Explorer context menu integration
-- [ ] Misc: maximize on start, multiple instances, settings location
+- [x] Explorer context menu integration: "Open with rhex" and "Open with rhex (read-only)" (per user, no admin rights needed)
+- [x] Misc: first editor window maximized or cascaded, single instance (files open in the running rhex) or multiple instances, settings in %APPDATA% or portable rhex.ini next to rhex.exe
 - [x] Formatting: per-element colors (offset, data, odd columns, selection, modified data) for light and dark themes, bold / italic / underline for modified data, any installed fixed-width font, live preview
 - [x] View settings: bytes per row, fit to window, byte grouping, character set, offset base, hex letter case
 - [x] Data inspector settings: choose, reorder and rename the shown data types
@@ -156,10 +158,10 @@ Protected processes (PPL) and anti-cheat protected games are out of scope: no ke
 
 ## M. Application
 
-- [ ] MDI layouts: cascade, tile horizontally / vertically
-- [ ] Dockable panels
+- [x] MDI layouts: maximized (tabs), cascade, tile horizontally / vertically (Window menu)
+- [x] Dockable panels: data inspector, results and memory sections dock left / right / bottom or float
 - [~] Elevation when needed  ("Restart as administrator" button; you confirm the UAC prompt)
-- [x] Open files from the command line
+- [x] Open files from the command line (`--readonly` opens them read-only)
 - [x] Multiple languages: English and Korean (follows the Windows UI language, switch in View → Language)
 - [ ] Installer / portable package
 - [ ] Update check

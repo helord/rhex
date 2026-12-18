@@ -49,6 +49,10 @@ pub struct OptionsUi {
     fonts: Option<Vec<FontFile>>,
     insp_row: usize,
     rename: Option<String>,
+    /// Explorer menu entries and settings location (not part of Config: registry / file location)
+    shell_open: bool,
+    shell_ro: bool,
+    portable: bool,
 }
 
 impl OptionsUi {
@@ -72,6 +76,9 @@ impl App {
     pub(super) fn open_options(&mut self, tab: Option<Tab>) {
         let o = &mut self.tools.opts;
         o.draft = Some(self.cfg.clone());
+        o.shell_open = crate::shell::is_installed(crate::shell::Entry::Open);
+        o.shell_ro = crate::shell::is_installed(crate::shell::Entry::OpenReadOnly);
+        o.portable = crate::config::is_portable();
         if let Some(t) = tab {
             o.tab = t;
         }
@@ -98,7 +105,7 @@ impl App {
             egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.set_min_height(400.0);
                 match o.tab {
-                    Tab::General => general_tab(ui, &mut d),
+                    Tab::General => general_tab(ui, &mut d, o),
                     Tab::Format => format_tab(ui, &mut d, o),
                     Tab::View => view_tab(ui, &mut d),
                     Tab::Inspector => inspector_tab(ui, &mut d, o),
@@ -136,12 +143,28 @@ impl App {
         }
         self.cfg = new;
         self.cfg.apply_lang();
+        let o = &self.tools.opts;
+        let (so, sr, port) = (o.shell_open, o.shell_ro, o.portable);
+        let mut errs = Vec::new();
+        for (e, on) in [(crate::shell::Entry::Open, so), (crate::shell::Entry::OpenReadOnly, sr)] {
+            if crate::shell::is_installed(e) != on {
+                if let Err(err) = crate::shell::set_installed(e, on) {
+                    errs.push(format!("{}: {err}", e.label()));
+                }
+            }
+        }
+        if let Err(err) = self.cfg.set_portable(port) {
+            errs.push(tf!("설정 위치를 바꿀 수 없습니다: {err}", "Cannot change the settings location: {err}"));
+        }
         self.cfg.save();
+        if !errs.is_empty() {
+            self.message = Some(errs.join("\n"));
+        }
         self.tools.opts.rename = None;
     }
 }
 
-fn general_tab(ui: &mut Ui, d: &mut Config) {
+fn general_tab(ui: &mut Ui, d: &mut Config, o: &mut OptionsUi) {
     ui.group(|ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(t!("알림", "Notifications")).strong());
@@ -158,7 +181,20 @@ fn general_tab(ui: &mut Ui, d: &mut Config) {
     });
     ui.group(|ui| {
         ui.set_width(ui.available_width());
+        ui.label(RichText::new(t!("탐색기 콘텍스트 메뉴", "Explorer context menu")).strong());
+        ui.checkbox(&mut o.shell_open, crate::shell::Entry::Open.label());
+        ui.checkbox(&mut o.shell_ro, crate::shell::Entry::OpenReadOnly.label());
+        ui.label(RichText::new(t!("파일을 오른쪽 클릭했을 때 나오는 메뉴입니다. 현재 사용자에게만 등록됩니다.", "Shown when you right-click a file. Registered for the current user only.")).weak());
+    });
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
         ui.label(RichText::new(t!("기타", "Misc")).strong());
+        ui.checkbox(&mut d.first_maximized, t!("첫 번째 편집기 창을 최대화해서 열기 (끄면 계단식)", "Open the first editor window maximized (otherwise cascaded)"));
+        ui.checkbox(&mut d.multi_instance, t!("여러 개 실행 허용 (끄면 이미 실행 중인 rhex에서 엽니다, 다음 실행부터)", "Allow multiple instances (otherwise files open in the running rhex; from the next start)"));
+        ui.checkbox(&mut o.portable, t!("설정을 rhex.exe 옆 rhex.ini에 저장 (포터블)", "Store settings in rhex.ini next to rhex.exe (portable)"));
+        if let Some(p) = crate::config::location() {
+            ui.label(RichText::new(tf!("현재 설정 파일: {}", "Current settings file: {}", p.display())).weak());
+        }
         ui.horizontal(|ui| {
             ui.label(t!("테마:", "Theme:"));
             ui.radio_value(&mut d.dark, false, t!("밝게", "Light"));

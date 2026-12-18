@@ -31,6 +31,8 @@ pub struct Document {
     pub scroll_x: f32,
     /// Imported document: undefined gaps are folded (and folds that are no longer undefined are dropped)
     pub fold_undefined: bool,
+    /// Stable id for window state (indices shift when documents close)
+    pub uid: u64,
     pub bookmarks: [Option<u64>; 10],
     pub want_caret_visible: bool,
     /// 디스크·RAM 문서의 이름(\\.\PhysicalDrive1, 프로세스 이름 등). 파일이면 None.
@@ -57,6 +59,10 @@ impl Document {
             scroll_accum: 0.0,
             scroll_x: 0.0,
             fold_undefined: false,
+            uid: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             bookmarks: [None; 10],
             want_caret_visible: false,
             device: None,

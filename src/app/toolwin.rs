@@ -12,7 +12,117 @@ pub enum ToolWin {
     Sections,
 }
 
+impl ToolWin {
+    pub fn title(self) -> &'static str {
+        match self {
+            ToolWin::Inspector => t!("데이터 변환기", "Data inspector"),
+            ToolWin::Results => t!("결과", "Results"),
+            ToolWin::Sections => t!("메모리 섹션", "Memory sections"),
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            ToolWin::Inspector => "inspector",
+            ToolWin::Results => "results",
+            ToolWin::Sections => "sections",
+        }
+    }
+}
+
+const DOCKS: [&str; 4] = ["left", "right", "bottom", "float"];
+
+fn dock_label(d: &str) -> &'static str {
+    match d {
+        "left" => t!("왼쪽에 고정", "Dock left"),
+        "right" => t!("오른쪽에 고정", "Dock right"),
+        "bottom" => t!("아래에 고정", "Dock bottom"),
+        _ => t!("떠 있는 창", "Floating"),
+    }
+}
+
 impl App {
+    fn dock_of(&mut self, t: ToolWin) -> &mut String {
+        match t {
+            ToolWin::Inspector => &mut self.cfg.dock_inspector,
+            ToolWin::Results => &mut self.cfg.dock_results,
+            ToolWin::Sections => &mut self.cfg.dock_sections,
+        }
+    }
+
+    fn close_tool(&mut self, t: ToolWin) {
+        match t {
+            ToolWin::Inspector => self.tools.show_inspector = false,
+            ToolWin::Results => self.tools.show_results = false,
+            ToolWin::Sections => self.tools.dev.show_sections = false,
+        }
+    }
+
+    /// Title row of a tool window: name, position menu and close button.
+    fn tool_header(&mut self, ui: &mut Ui, t: ToolWin) {
+        ui.horizontal(|ui| {
+            ui.strong(t.title());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("×").on_hover_text(t!("닫기", "Close")).clicked() {
+                    self.close_tool(t);
+                }
+                ui.menu_button("⇔", |ui| {
+                    for d in DOCKS {
+                        let cur = self.dock_of(t).clone();
+                        if ui.radio(cur == d, dock_label(d)).clicked() {
+                            *self.dock_of(t) = d.to_string();
+                            self.cfg.save();
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(t!("창 위치", "Window position"));
+            });
+        });
+    }
+
+    fn tool_contents(&mut self, ui: &mut Ui, t: ToolWin) {
+        self.tool_header(ui, t);
+        match t {
+            ToolWin::Inspector => self.inspector_panel(ui),
+            ToolWin::Results => self.results_panel(ui),
+            ToolWin::Sections => self.sections_panel(ui),
+        }
+    }
+
+    /// Shows a tool window at its dock side, or floating. Returns its rectangle.
+    pub(super) fn show_tool(&mut self, ui: &mut Ui, t: ToolWin) -> Option<Rect> {
+        let side = self.dock_of(t).clone();
+        // 위치마다 다른 id: 크기 기억이 섞이지 않게
+        let pid = egui::Id::new((t.id(), side.as_str()));
+        let (def_w, def_h) = match t {
+            ToolWin::Inspector => (380.0, 260.0),
+            ToolWin::Results => (420.0, 180.0),
+            ToolWin::Sections => (470.0, 220.0),
+        };
+        match side.as_str() {
+            "left" => Some(egui::Panel::left(pid).resizable(true).default_size(def_w).min_size(200.0).show(ui, |ui| self.tool_contents(ui, t)).response.rect),
+            "right" => Some(egui::Panel::right(pid).resizable(true).default_size(def_w).min_size(200.0).show(ui, |ui| self.tool_contents(ui, t)).response.rect),
+            "bottom" => Some(egui::Panel::bottom(pid).resizable(true).default_size(def_h).min_size(80.0).show(ui, |ui| self.tool_contents(ui, t)).response.rect),
+            _ => {
+                let ctx = ui.ctx().clone();
+                // 처음 뜰 때는 메뉴·도구 모음을 가리지 않게 편집 영역 오른쪽 위에
+                let area = ui.available_rect_before_wrap();
+                let pos = egui::pos2((area.right() - def_w - 24.0).max(area.left()), area.top() + 24.0);
+                egui::Window::new(t.title())
+                    .id(pid)
+                    .title_bar(false)
+                    .default_pos(pos)
+                    .constrain_to(area)
+                    .resizable(true)
+                    .default_size([def_w, def_h.max(240.0)])
+                    .show(&ctx, |ui| self.tool_contents(ui, t))
+                    .map(|r| r.response.rect)
+            }
+        }
+    }
+
     fn visible_tools(&self) -> Vec<ToolWin> {
         let mut v = Vec::new();
         if self.tools.show_inspector && !self.docs.is_empty() {

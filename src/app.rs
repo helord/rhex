@@ -10,6 +10,9 @@ use std::path::PathBuf;
 mod devices;
 mod options;
 mod toolwin;
+mod layout;
+mod toolbar;
+use layout::WinLayout;
 mod fill;
 use fill::FillDlg;
 mod fileio;
@@ -95,15 +98,26 @@ pub struct App {
     status: String,
     tools: Tools,
     quit_now: bool,
+    layout: WinLayout,
+    /// Re-arrange cascaded windows on the next frame
+    relayout: bool,
+    /// Editor area size the cascade was last arranged for
+    cascade_size: egui::Vec2,
+    /// Files handed over by later launches (single instance)
+    open_rx: Option<std::sync::mpsc::Receiver<crate::instance::OpenRequest>>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, req: crate::instance::OpenRequest) -> Self {
         let cfg = Config::load();
         cfg.apply_lang();
         crate::setup_fonts(&cc.egui_ctx, &cfg.font_name);
-        cc.egui_ctx.set_visuals(if cfg.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+       cc.egui_ctx.set_visuals(if cfg.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        let layout = if cfg.first_maximized { WinLayout::Maximized } else { WinLayout::Cascade };
         let mut app = Self {
+            layout,
+            relayout: false,
+            cascade_size: egui::Vec2::ZERO,
             docs: Vec::new(),
             active: 0,
             table: CharTable::new(cfg.view.encoding),
@@ -125,11 +139,38 @@ impl App {
             status: String::new(),
             tools: Tools::default(),
             quit_now: false,
+            open_rx: None,
         };
-        for f in files {
-            app.open_path(f);
+        if !app.cfg.multi_instance {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            crate::instance::listen(tx, move || ctx.request_repaint());
+            app.open_rx = Some(rx);
         }
+        app.open_request(req);
         app
+    }
+
+    fn open_request(&mut self, req: crate::instance::OpenRequest) {
+        for f in req.files {
+            self.open_path(f);
+            if req.readonly {
+                if let Some(d) = self.docs.get_mut(self.active) {
+                    d.readonly = true;
+                }
+            }
+        }
+    }
+
+    /// Files sent by another launch: open them and bring this window to the front.
+    fn poll_open_requests(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.open_rx else { return };
+        let reqs: Vec<_> = rx.try_iter().collect();
+        for r in reqs {
+            self.open_request(r);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
     }
 
     fn device_menu_items(&mut self, ui: &mut Ui) {
@@ -818,6 +859,15 @@ impl App {
                     }
                 });
                 ui.separator();
+                ui.menu_button(t!("도구 모음", "Toolbars"), |ui| {
+                    changed |= ui.checkbox(&mut self.cfg.show_std_toolbar, t!("표준", "Standard")).changed();
+                    changed |= ui.checkbox(&mut self.cfg.show_fmt_toolbar, t!("형식", "Format")).changed();
+                    ui.separator();
+                    if ui.button(t!("사용자 지정...", "Customize...")).clicked() {
+                        ui.close();
+                        self.open_toolbar_customize();
+                    }
+                });
                 ui.checkbox(&mut self.tools.show_inspector, t!("데이터 변환기", "Data inspector"));
                 ui.checkbox(&mut self.tools.dev.show_sections, t!("메모리 섹션 목록", "Memory sections"));
                 if ui.checkbox(&mut self.tools.show_results, t!("결과 (체크섬 · 검색 결과)", "Results (checksums · search results)")).clicked() {
@@ -902,6 +952,23 @@ impl App {
             });
 
             ui.menu_button(t!("창", "Window"), |ui| {
+                for l in [WinLayout::Maximized, WinLayout::Cascade, WinLayout::TileHorizontal, WinLayout::TileVertical] {
+                    if ui.radio(self.layout == l, l.label()).clicked() {
+                        self.set_layout(l);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.add_enabled(!self.docs.is_empty(), Button::new(t!("모두 닫기", "Close all"))).clicked() {
+                    ui.close();
+                    for i in (0..self.docs.len()).rev() {
+                        self.request_close(i);
+                        if self.pending.is_some() {
+                            break;
+                        }
+                    }
+                }
+                ui.separator();
                 for i in 0..self.docs.len() {
                     let d = &self.docs[i];
                     let label = format!("{}{}", d.title, if d.is_modified() { " *" } else { "" });
@@ -1334,10 +1401,21 @@ impl eframe::App for App {
             self.tools_shortcuts(&ctx);
         }
         self.run_job(&ctx);
+        self.poll_open_requests(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| {
             self.menu_bar(ui);
         });
+        if self.cfg.show_std_toolbar || self.cfg.show_fmt_toolbar {
+            egui::Panel::top("toolbars").show(ui, |ui| {
+                if self.cfg.show_std_toolbar {
+                    self.standard_toolbar(ui);
+                }
+                if self.cfg.show_fmt_toolbar {
+                    self.format_toolbar(ui);
+                }
+            });
+        }
         if !self.docs.is_empty() {
             egui::Panel::top("tabs").show(ui, |ui| self.tabs(ui));
         }
@@ -1345,26 +1423,23 @@ impl eframe::App for App {
             egui::Panel::top("sector_bar").show(ui, |ui| self.sector_toolbar(ui));
         }
         let mut tool_rects: Vec<(Option<toolwin::ToolWin>, egui::Rect)> = Vec::new();
-        if self.tools.dev.show_sections && self.has_sections() {
-            let r = egui::Panel::left("sections").resizable(true).default_size(470.0).min_size(200.0).show(ui, |ui| self.sections_panel(ui));
-            tool_rects.push((Some(toolwin::ToolWin::Sections), r.response.rect));
-        }
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 self.status_bar(ui);
                 self.job_status(ui);
             });
         });
-        if self.tools.show_results {
-            let r = egui::Panel::bottom("results").resizable(true).default_size(180.0).show(ui, |ui| self.results_panel(ui));
-            tool_rects.push((Some(toolwin::ToolWin::Results), r.response.rect));
-        }
-        if self.tools.show_inspector && !self.docs.is_empty() {
-            let r = egui::Panel::right("inspector").resizable(true).default_size(380.0).min_size(260.0).max_size(700.0).show(ui, |ui| {
-                ui.strong(t!("데이터 변환기", "Data inspector"));
-                self.inspector_panel(ui);
-            });
-            tool_rects.push((Some(toolwin::ToolWin::Inspector), r.response.rect));
+        let shown = [
+            (toolwin::ToolWin::Sections, self.tools.dev.show_sections && self.has_sections()),
+            (toolwin::ToolWin::Results, self.tools.show_results),
+            (toolwin::ToolWin::Inspector, self.tools.show_inspector && !self.docs.is_empty()),
+        ];
+        for (t, on) in shown {
+            if on {
+                if let Some(r) = self.show_tool(ui, t) {
+                    tool_rects.push((Some(t), r));
+                }
+            }
         }
         for (t, r) in &tool_rects {
             toolwin::mark_active(ui, *r, self.tools.active_tool == *t);
@@ -1373,9 +1448,16 @@ impl eframe::App for App {
         let dialogs_open = self.goto.open || self.block.open || self.bpr.open || self.insert.open || self.fill.open || modal_open || self.tools.any_dialog_open();
         let mut actions = Vec::new();
         let editor_keys = !dialogs_open && self.tools.active_tool.is_none();
+        let mut cascade_area = None;
         let central = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             if let Some(acts) = self.compare_view(ui, editor_keys) {
                 actions = acts;
+            } else if !self.docs.is_empty() && self.layout == WinLayout::Cascade {
+                let r = ui.available_rect_before_wrap();
+                ui.allocate_rect(r, egui::Sense::hover());
+                cascade_area = Some(r);
+            } else if !self.docs.is_empty() && matches!(self.layout, WinLayout::TileHorizontal | WinLayout::TileVertical) {
+                actions = self.tiled_view(ui, editor_keys, self.layout == WinLayout::TileHorizontal);
             } else if let Some(d) = self.docs.get_mut(self.active) {
                 actions = hexview::show(ui, d, &self.cfg.view, self.cfg.palette(), &self.table, editor_keys);
             } else {
@@ -1384,6 +1466,9 @@ impl eframe::App for App {
                 });
             }
         });
+        if let Some(area) = cascade_area {
+            actions = self.cascade_view(&ctx, area, editor_keys);
+        }
         if !dialogs_open {
             tool_rects.push((None, central.response.rect));
             self.tool_window_clicks(&ctx, &tool_rects);
@@ -1403,6 +1488,7 @@ impl eframe::App for App {
         self.fileio_dialogs(&ctx);
         self.device_dialogs(&ctx);
         self.options_dialog(&ctx);
+        self.toolbar_customize_dialog(&ctx);
         if self.quit_now {
             self.allow_exit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

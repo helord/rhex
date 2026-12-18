@@ -12,6 +12,9 @@ mod encoding;
 mod export;
 mod extfile;
 mod fileops;
+mod instance;
+mod plugin;
+mod shell;
 mod fill;
 mod print;
 mod ram;
@@ -39,6 +42,14 @@ pub fn setup_fonts(ctx: &egui::Context, editor_font: &str) {
     };
     let malgun = load("malgun", "malgun.ttf");
     let consolas = load("consolas", "consola.ttf");
+    // Toolbar icons: the Windows icon font (Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10)
+    let _ = load("segoe-icons", "SegoeIcons.ttf") || load("segoe-icons", "segmdl2.ttf");
+    let mut icons: Vec<String> = ["segoe-icons", "egui-icons", "emoji-icon-font", "NotoEmoji-Regular"].iter().filter(|n| fonts.font_data.contains_key(**n)).map(|n| n.to_string()).collect();
+    icons.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
+    if malgun {
+        icons.push("malgun".to_owned());
+    }
+    fonts.families.insert(egui::FontFamily::Name("icons".into()), icons);
     if malgun {
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "malgun".to_owned());
         fonts.families.entry(egui::FontFamily::Monospace).or_default().push("malgun".to_owned());
@@ -60,7 +71,10 @@ pub fn setup_fonts(ctx: &egui::Context, editor_font: &str) {
 }
 
 fn main() -> eframe::Result {
-    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let req = instance::OpenRequest::from_args(std::env::args_os().skip(1));
+    if !config::Config::load().multi_instance && instance::forward(&req).unwrap_or(false) {
+        return Ok(());
+    }
     extfile::cleanup_stale();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 700.0]).with_drag_and_drop(true),
@@ -70,7 +84,7 @@ fn main() -> eframe::Result {
         "rhex",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(app::App::new(cc, files)))
+            Ok(Box::new(app::App::new(cc, req)))
         }),
     )
 }

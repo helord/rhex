@@ -147,6 +147,12 @@ pub struct Tools {
     pub io: super::fileio::FileIoUi,
     pub dev: super::devices::DevicesUi,
     pub opts: super::options::OptionsUi,
+    pub tb_custom: super::toolbar::CustomizeUi,
+    /// Data inspector plugins (loaded the first time the inspector is shown)
+    pub plugins: Option<Vec<crate::plugin::Converter>>,
+    pub plugin_errors: Vec<(String, String)>,
+    pub plugin_sel: Option<usize>,
+    pub plugin_edit: Option<(usize, String)>,
     /// Tool window that has the keyboard (Alt+F7); None = the editor
     pub active_tool: Option<super::toolwin::ToolWin>,
     pub results_sel: Option<usize>,
@@ -177,6 +183,11 @@ impl Default for Tools {
             io: Default::default(),
             dev: Default::default(),
             opts: Default::default(),
+            tb_custom: Default::default(),
+            plugins: None,
+            plugin_errors: Vec::new(),
+            plugin_sel: None,
+            plugin_edit: None,
             active_tool: None,
             results_sel: None,
             results_scroll: false,
@@ -187,7 +198,7 @@ impl Default for Tools {
 
 impl Tools {
     pub fn any_dialog_open(&self) -> bool {
-        self.search.open || self.checksum.open || self.compare.open || self.prompt.is_some() || self.insp_edit.is_some() || self.io.split.open || self.io.concat.open || self.io.shred.open || self.io.export_settings || self.dev.any_open() || self.opts.is_open()
+        self.search.open || self.checksum.open || self.compare.open || self.prompt.is_some() || self.insp_edit.is_some() || self.io.split.open || self.io.concat.open || self.io.shred.open || self.io.export_settings || self.dev.any_open() || self.opts.is_open() || self.tb_custom.items.is_some()
     }
 
     /// 문서가 닫힐 때 그 문서를 가리키는 상태를 정리한다.
@@ -765,6 +776,11 @@ impl App {
             return;
         };
         let t = &mut self.tools;
+        if t.plugins.is_none() {
+            let (p, e) = crate::plugin::load_all();
+            t.plugins = Some(p);
+            t.plugin_errors = e;
+        }
         ui.horizontal(|ui| {
             ui.label(t!("바이트 순서:", "Byte order:"));
             ui.radio_value(&mut t.insp.big_endian, false, t!("리틀 엔디언", "Little endian"));
@@ -883,7 +899,67 @@ impl App {
                     }
                     ui.end_row();
                 }
+                // 플러그인 형식
+                let plugins = t.plugins.as_deref().unwrap_or(&[]);
+                for (pi, c) in plugins.iter().enumerate() {
+                    let sel = t.plugin_sel == Some(pi);
+                    if ui.selectable_label(sel, &c.friendly_name).on_hover_text(tf!("플러그인: {}", "Plugin: {}", c.dll)).clicked() {
+                        t.plugin_sel = Some(pi);
+                        t.insp_sel = None;
+                    }
+                    let pbytes = d.read_range(caret, (caret + c.max_size as u64).min(len)).unwrap_or_default();
+                    let val = c.decode(&pbytes, t.insp.big_endian, t.insp.ints_hex);
+                    let editing = matches!(&t.plugin_edit, Some((e, _)) if *e == pi);
+                    if editing {
+                        let mut finish = None;
+                        if let Some((_, buf)) = &mut t.plugin_edit {
+                            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY));
+                            if !r.has_focus() && !r.lost_focus() {
+                                r.request_focus();
+                            }
+                            if r.lost_focus() {
+                                finish = Some(ui.input(|i| i.key_pressed(Key::Enter)).then(|| buf.clone()));
+                            }
+                        }
+                        if let Some(f) = finish {
+                            if let Some(text) = f {
+                                match c.encode(&text, t.insp.big_endian, t.insp.ints_hex) {
+                                    Ok(b) => {
+                                        write = Some(b);
+                                        t.insp_error = None;
+                                    }
+                                    Err(e) => t.insp_error = Some(format!("{}: {e}", c.friendly_name)),
+                                }
+                            }
+                            t.plugin_edit = None;
+                        }
+                    } else {
+                        let (text, color) = match &val {
+                            Ok(v) => (v.clone(), ui.visuals().text_color()),
+                            Err(e) => (format!("({e})"), ui.visuals().weak_text_color()),
+                        };
+                        let r = ui.add(egui::Label::new(RichText::new(text).color(color).monospace()).sense(egui::Sense::click()));
+                        if r.clicked() {
+                            t.plugin_sel = Some(pi);
+                        }
+                        if r.double_clicked() && c.can_edit && d.can_edit() {
+                            t.plugin_edit = Some((pi, val.clone().unwrap_or_default()));
+                        }
+                        r.on_hover_text(if c.can_edit { t!("두 번 클릭해서 편집", "Double-click to edit") } else { t!("읽기 전용", "Read-only") });
+                    }
+                    ui.end_row();
+                }
             });
+            for (f, e) in &t.plugin_errors {
+                ui.colored_label(Color32::from_rgb(200, 120, 0), tf!("플러그인 {f}: {e}", "Plugin {f}: {e}"));
+            }
+            if t.plugins.as_ref().is_some_and(|p| !p.is_empty()) || !t.plugin_errors.is_empty() {
+                if ui.small_button(t!("플러그인 다시 불러오기", "Reload plugins")).clicked() {
+                    t.plugin_edit = None;
+                    t.plugin_sel = None;
+                    t.plugins = None;
+                }
+            }
             if let Some(e) = &t.insp_error {
                 ui.colored_label(Color32::RED, e);
             }
@@ -948,11 +1024,6 @@ impl App {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tools.results_tab, ResultsTab::Checksums, t!("체크섬", "Checksums"));
             ui.selectable_value(&mut self.tools.results_tab, ResultsTab::Search, tf!("검색 결과 ({})", "Search results ({})", self.tools.results.len()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("×").on_hover_text(t!("닫기", "Close")).clicked() {
-                    self.tools.show_results = false;
-                }
-            });
         });
         ui.separator();
         match self.tools.results_tab {

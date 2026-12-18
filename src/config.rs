@@ -27,23 +27,49 @@ pub struct Config {
     pub insp_items: Vec<InspItem>,
     pub warn_filtered_clip: bool,
     pub warn_filtered_sel: bool,
+    /// Open the first editor window maximized (tabbed); otherwise cascade
+    pub first_maximized: bool,
+    /// Allow several running copies; otherwise files open in the running one
+    pub multi_instance: bool,
+    pub show_std_toolbar: bool,
+    pub show_fmt_toolbar: bool,
+    /// Standard toolbar buttons in order ("open,save,...")
+    pub toolbar_items: String,
+    /// Dock side of the tool panels: "left" / "right" / "bottom" / "float"
+    pub dock_inspector: String,
+    pub dock_results: String,
+    pub dock_sections: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { view: ViewSettings::default(), recent: Vec::new(), make_backup: false, confirm_resize: false, dark: false, export: crate::export::Opts::default(), disk_write_warn: true, disk_ro_default: true, ram_fold: true, recent_images: Vec::new(), lang: None, pal_light: Palette::light(), pal_dark: Palette::dark(), font_name: String::new(), insp_items: default_insp_items(), warn_filtered_clip: true, warn_filtered_sel: true }
+        Self { view: ViewSettings::default(), recent: Vec::new(), make_backup: false, confirm_resize: false, dark: false, export: crate::export::Opts::default(), disk_write_warn: true, disk_ro_default: true, ram_fold: true, recent_images: Vec::new(), lang: None, pal_light: Palette::light(), pal_dark: Palette::dark(), font_name: String::new(), insp_items: default_insp_items(), warn_filtered_clip: true, warn_filtered_sel: true, first_maximized: true, multi_instance: false, show_std_toolbar: true, show_fmt_toolbar: true, toolbar_items: String::new(), dock_inspector: "right".into(), dock_results: "bottom".into(), dock_sections: "left".into() }
     }
 }
 
+fn portable_path() -> Option<PathBuf> {
+    std::env::current_exe().ok().map(|e| e.with_file_name("rhex.ini"))
+}
+
+fn user_path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("rhex").join("settings.ini"))
+}
+
 fn path() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        let portable = exe.with_file_name("rhex.ini");
-        if portable.exists() {
-            return Some(portable);
-        }
+    match portable_path() {
+        Some(p) if p.exists() => Some(p),
+        _ => user_path(),
     }
-    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("rhex");
-    Some(dir.join("settings.ini"))
+}
+
+/// Settings are kept next to rhex.exe (portable) instead of in %APPDATA%.
+pub fn is_portable() -> bool {
+    portable_path().is_some_and(|p| p.exists())
+}
+
+/// Where the settings file is now.
+pub fn location() -> Option<PathBuf> {
+    path()
 }
 
 impl Config {
@@ -123,8 +149,17 @@ impl Config {
         }
         c.warn_filtered_clip = map.get("warn_filtered_clip") != Some(&"0");
         c.warn_filtered_sel = map.get("warn_filtered_sel") != Some(&"0");
-        c
-    }
+        let st = |k: &str| map.get(k).map(|s| s.to_string());
+        c.first_maximized = map.get("first_maximized") != Some(&"0");
+        c.multi_instance = map.get("multi_instance") == Some(&"1");
+        c.show_std_toolbar = map.get("toolbar_standard") != Some(&"0");
+        c.show_fmt_toolbar = map.get("toolbar_format") != Some(&"0");
+        c.toolbar_items = st("toolbar_items").unwrap_or_default();
+        let dock = |k: &str, d: &str| st(k).filter(|s| ["left", "right", "bottom", "float"].contains(&s.as_str())).unwrap_or_else(|| d.into());
+        c.dock_inspector = dock("dock_inspector", "right");
+        c.dock_results = dock("dock_results", "bottom");
+        c.dock_sections = dock("dock_sections", "left");
+        c    }
 
     pub fn save(&self) {
         let Some(p) = path() else { return };
@@ -172,7 +207,27 @@ impl Config {
         s += &format!("colors_light={}\ncolors_dark={}\nfont={}\n", self.pal_light.to_string(), self.pal_dark.to_string(), self.font_name);
         s += &format!("inspector_types={}\n", insp_to_string(&self.insp_items));
         s += &format!("warn_filtered_clip={}\nwarn_filtered_sel={}\n", b(self.warn_filtered_clip), b(self.warn_filtered_sel));
+        s += &format!("first_maximized={}\nmulti_instance={}\n", b(self.first_maximized), b(self.multi_instance));
+        s += &format!("toolbar_standard={}\ntoolbar_format={}\ntoolbar_items={}\n", b(self.show_std_toolbar), b(self.show_fmt_toolbar), self.toolbar_items);
+        s += &format!("dock_inspector={}\ndock_results={}\ndock_sections={}\n", self.dock_inspector, self.dock_results, self.dock_sections);
         let _ = std::fs::write(p, s);
+    }
+
+    /// Moves the settings between %APPDATA% (per user) and rhex.ini next to rhex.exe (portable).
+    pub fn set_portable(&self, portable: bool) -> std::io::Result<()> {
+        let Some(pp) = portable_path() else { return Ok(()) };
+        if portable == is_portable() {
+            return Ok(());
+        }
+        if portable {
+            // 폴더에 쓸 수 있는지 먼저 확인 (Program Files 등)
+            std::fs::write(&pp, "")?;
+            self.save();
+        } else {
+            std::fs::remove_file(&pp)?;
+            self.save();
+        }
+        Ok(())
     }
 
     /// Apply the configured language (or the Windows UI language).

@@ -34,6 +34,7 @@ See [FEATURES.md](FEATURES.md) for the complete checklist and current status.
 - View and edit the bytes at the cursor as Int8…Int64, LEB128, float, double, Real48, 80-bit extended, DOS date/time, FILETIME, OLE time, `time_t`, GUID, UTF-8, ANSI / wide chars, binary
 - Built-in **x86 / x86-64 disassembly** of the bytes at the cursor
 - Follow integers as pointers (absolute or relative)
+- **Plugins:** loads data inspector plugins written for the HxD plugin framework (64-bit DLLs in a `Plugins` folder next to `rhex.exe`)
 
 ### Analysis
 - **Checksums and hashes:** CRC-16, CRC-16/CCITT, CRC-32, CRC-32C, custom CRC, Checksum-8/16/32/64, **MD2, MD4, MD5, SHA-1, SHA-256, SHA-384, SHA-512**
@@ -56,6 +57,13 @@ See [FEATURES.md](FEATURES.md) for the complete checklist and current status.
 - Read and write virtual memory; unreadable pages are shown as `??`
 - Inaccessible address ranges are folded away; memory section panel with protection flags and module names
 
+### Workspace
+- Standard and format **toolbars**, with customizable buttons
+- **MDI layouts:** tabs (maximized), cascade, tile horizontally / vertically
+- **Dockable panels:** data inspector, results and memory sections dock left, right, bottom or float
+- **Explorer context menu:** "Open with rhex" and "Open with rhex (read-only)"
+- Single instance (files open in the running rhex) or multiple instances
+
 ### File tools
 - **File splitter** and **file concatenation**
 - **File shredder** (secure delete: zeros, DoD 5220.22-M, random passes)
@@ -70,9 +78,9 @@ cd rhex
 cargo build --release
 ```
 
-The program is `target\release\rhex.exe`. You can pass files on the command line: `rhex.exe file.bin`.
+The program is `target\release\rhex.exe`. You can pass files on the command line: `rhex.exe file.bin`, or `rhex.exe --readonly file.bin` to open them read-only.
 
-Settings are stored in `%APPDATA%\rhex\settings.ini`. Put an empty `rhex.ini` next to `rhex.exe` to run in portable mode.
+Settings are stored in `%APPDATA%\rhex\settings.ini`. To run in portable mode, tick "Store settings in rhex.ini next to rhex.exe" in Options, or put an empty `rhex.ini` next to `rhex.exe`.
 
 ## Administrator rights
 

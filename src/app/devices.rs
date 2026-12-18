@@ -541,7 +541,6 @@ impl App {
         let regions = d.buf.source.regions().to_vec();
         let caret = d.caret;
         ui.horizontal(|ui| {
-            ui.strong(t!("메모리 섹션", "Memory sections"));
             if ui.small_button(t!("새로 고침 (F5)", "Refresh (F5)")).clicked() && !d.is_modified() {
                 d.reload();
             }
