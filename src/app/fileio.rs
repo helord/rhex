@@ -5,7 +5,7 @@ use super::tools::Job;
 use crate::document::Document;
 use crate::export::{Exporter, Format, ImportFormat, Meta};
 use crate::fileops::{FileOp, NamePattern, ShredMethod, size_presets};
-use egui::{Button, Color32, RichText};
+use egui::Button;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -14,7 +14,7 @@ pub struct ExportJob {
     pub doc: usize,
     pub fmt: Format,
     pub exp: Exporter,
-    pub out: Option<(std::io::BufWriter<std::fs::File>, PathBuf)>,
+    pub out: Option<(std::io::BufWriter<crate::outfile::OutFile>, PathBuf)>,
     pub clip: Vec<u8>,
 }
 
@@ -125,12 +125,21 @@ impl App {
 
     pub(super) fn export_to_file(&mut self, fmt: Format) {
         let Some(d) = self.docs.get(self.active) else { return };
-        let Some(meta) = self.export_meta(d, true) else { return };
+        if self.export_meta(d, true).is_none() {
+            return;
+        }
         let (fname, exts) = fmt.filter();
         let stem = d.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
         let Some(path) = rfd::FileDialog::new().set_title(tf!("{} (으)로 내보내기", "Export as {}", fmt.label())).add_filter(fname, exts).set_file_name(format!("{stem}.{}", exts[0])).save_file() else {
             return;
         };
+        self.export_to_path(fmt, path);
+    }
+
+    /// Exports the active document to path (chosen already).
+    pub(super) fn export_to_path(&mut self, fmt: Format, path: PathBuf) {
+        let Some(d) = self.docs.get(self.active) else { return };
+        let Some(meta) = self.export_meta(d, true) else { return };
         if d.path.as_ref() == Some(&path) {
             self.message = Some(t!("편집 중인 파일 자신에게는 내보낼 수 없습니다.", "Cannot export to the file being edited.").into());
             return;
@@ -142,21 +151,21 @@ impl App {
                 return;
             }
         };
-        let file = match std::fs::File::create(&path) {
+        let file = match crate::outfile::OutFile::create(&path) {
             Ok(f) => f,
             Err(e) => {
                 self.message = Some(tf!("{}을(를) 만들 수 없습니다: {e}", "Cannot create {}: {e}", path.display()));
                 return;
             }
         };
-        self.tools.job = Some(Job::Export(Box::new(ExportJob { doc: self.active, fmt, exp, out: Some((std::io::BufWriter::new(file), path)), clip: Vec::new() })));
+        self.start_job(Job::Export(Box::new(ExportJob { doc: self.active, fmt, exp, out: Some((std::io::BufWriter::new(file), path)), clip: Vec::new() })));
     }
 
     pub(super) fn copy_as(&mut self, fmt: Format) {
         let Some(d) = self.docs.get(self.active) else { return };
         let Some(meta) = self.export_meta(d, false) else { return };
         match Exporter::new(fmt, meta, self.cfg.export, self.table.clone(), &d.buf) {
-            Ok(exp) => self.tools.job = Some(Job::Export(Box::new(ExportJob { doc: self.active, fmt, exp, out: None, clip: Vec::new() }))),
+            Ok(exp) => self.start_job(Job::Export(Box::new(ExportJob { doc: self.active, fmt, exp, out: None, clip: Vec::new() }))),
             Err(e) => self.message = Some(e),
         }
     }
@@ -194,7 +203,7 @@ impl App {
 
     fn finish_export(&mut self, j: &mut ExportJob) {
         match j.out.take() {
-            Some((mut w, p)) => match w.flush() {
+            Some((w, p)) => match w.into_inner().map_err(|e| e.into_error()).and_then(|f| f.commit()) {
                 Ok(()) => self.status = tf!("{}(으)로 내보냈습니다: {}", "Exported as {}: {}", j.fmt.label(), p.display()),
                 Err(e) => self.message = Some(tf!("{}에 쓸 수 없습니다: {e}", "Cannot write to {}: {e}", p.display())),
             },
@@ -232,7 +241,12 @@ impl App {
                 return;
             }
         };
-        let d = &self.docs[self.active];
+        self.print_with(printer);
+    }
+
+    /// Prints the active document (or its selection) on a printer already chosen
+    pub(super) fn print_with(&mut self, printer: crate::print::Printer) {
+        let Some(d) = self.docs.get(self.active) else { return };
         let Some(mut meta) = self.export_meta(d, true) else { return };
         if !printer.selection_only {
             meta.start = 0;
@@ -262,7 +276,10 @@ impl App {
         let header = if lines.is_empty() { String::new() } else { lines.remove(0) };
         let offset_chars = lines.first().and_then(|l| l.find(' ')).unwrap_or(8);
         match printer.print(&crate::print::Content { title: &title, header: &header, lines: &lines, offset_chars }) {
-            Ok(n) => self.status = tf!("{n}쪽을 인쇄했습니다.", "Printed {n} pages."),
+            Ok(n) => {
+                let s = if n == 1 { "" } else { "s" };
+                self.status = tf!("{n}쪽을 인쇄했습니다.", "Printed {n} page{s}.");
+            }
             Err(e) => self.message = Some(e),
         }
     }
@@ -293,60 +310,68 @@ impl App {
         }
         let mut open = true;
         let mut go = false;
-        egui::Window::new(t!("파일 분할", "Split file")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        let mut cancel = false;
+        crate::theme::dialog(t!("파일 분할", "Split file")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             let s = &mut self.tools.io.split;
-            ui.label(t!("분할할 파일:", "File to split:"));
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut s.src).desired_width(380.0));
-                if ui.button("...").clicked() {
+            crate::theme::form(ui, "split_form", |ui| {
+                crate::theme::label(ui, t!("원본 파일", "Source"));
+                if crate::theme::path_field(ui, &mut s.src, 340.0) {
                     if let Some(p) = rfd::FileDialog::new().set_title(t!("분할할 파일", "File to split")).pick_file() {
                         s.src = p.display().to_string();
                         s.base = s.src.clone();
                     }
                 }
-            });
-            ui.label(t!("부분 파일의 기본 이름(경로 포함):", "Base name of the parts (with path):"));
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut s.base).desired_width(380.0));
-                if ui.button("...").clicked() {
+                ui.end_row();
+                crate::theme::label(ui, t!("저장 이름", "Output"));
+                if crate::theme::path_field(ui, &mut s.base, 340.0) {
                     if let Some(p) = rfd::FileDialog::new().set_title(t!("부분 파일 이름", "Part file name")).save_file() {
                         s.base = p.display().to_string();
                     }
                 }
-            });
-            ui.group(|ui| {
-                ui.label(t!("부분 파일 크기", "Part size"));
-                egui::ComboBox::from_id_salt("split_preset")
-                    .width(260.0)
-                    .selected_text(s.preset.map(|i| size_presets()[i].0).unwrap_or(t!("사용자 정의", "Custom")))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.preset, None, t!("사용자 정의", "Custom"));
-                        for (i, (n, _)) in size_presets().iter().enumerate() {
-                            ui.selectable_value(&mut s.preset, Some(i), *n);
-                        }
-                    });
-                ui.add_enabled_ui(s.preset.is_none(), |ui| {
-                    ui.horizontal(|ui| {
+                ui.end_row();
+                crate::theme::label(ui, t!("조각 크기", "Part size"));
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("split_preset")
+                        .width(200.0)
+                        .selected_text(s.preset.map(|i| size_presets()[i].0).unwrap_or(t!("직접 입력", "Custom")))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut s.preset, None, t!("직접 입력", "Custom"));
+                            for (i, (n, _)) in size_presets().iter().enumerate() {
+                                ui.selectable_value(&mut s.preset, Some(i), *n);
+                            }
+                        });
+                    if s.preset.is_none() {
                         ui.add(egui::DragValue::new(&mut s.size).range(1..=u64::MAX / (1 << 30)));
-                        egui::ComboBox::from_id_salt("split_unit").selected_text(units()[s.unit].0).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt("split_unit").width(70.0).selected_text(units()[s.unit].0).show_ui(ui, |ui| {
                             for (i, (n, _)) in units().iter().enumerate() {
                                 ui.selectable_value(&mut s.unit, i, *n);
                             }
                         });
-                    });
+                    }
                 });
+                ui.end_row();
+                crate::theme::label(ui, t!("이름 패턴", "Naming"));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for p in NamePattern::ALL {
+                        crate::theme::pick(ui, &mut s.pattern, p, p.label());
+                    }
+                });
+                ui.end_row();
             });
-            ui.label(t!("부분 파일의 이름 패턴:", "Part naming pattern:"));
-            for p in NamePattern::ALL {
-                ui.radio_value(&mut s.pattern, p, p.label());
-            }
             let base = PathBuf::from(&s.base);
             if !s.base.is_empty() {
-                ui.label(RichText::new(tf!("예: {}", "Example: {}", s.pattern.path(&base, 0).display())).weak());
+                crate::theme::note(ui, &tf!("예: {}", "Example: {}", s.pattern.path(&base, 0).display()));
             }
-            go = ui.add_enabled(!s.src.is_empty() && !s.base.is_empty(), Button::new(t!("확인", "OK"))).clicked();
+            let ready = !s.src.is_empty() && !s.base.is_empty();
+            crate::theme::footer(ui, |ui| {
+                go = ui.add_enabled(ready, crate::theme::primary(ui, t!("분할", "Split"))).clicked();
+                if ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked() {
+                    cancel = true;
+                }
+            });
         });
-        self.tools.io.split.open &= open;
+        self.tools.io.split.open &= open && !cancel;
         if go {
             let s = &self.tools.io.split;
             let size = match s.preset {
@@ -369,22 +394,30 @@ impl App {
         }
         let mut open = true;
         let mut go = false;
-        egui::Window::new(t!("파일 연결", "Concatenate files")).open(&mut open).collapsible(false).default_width(520.0).show(ctx, |ui| {
+        let mut cancel = false;
+        crate::theme::dialog(t!("파일 연결", "Concatenate files")).open(&mut open).collapsible(false).default_width(520.0).show(ctx, |ui| {
             let c = &mut self.tools.io.concat;
-            ui.label(t!("파일 목록(연결 순서):", "Files (in order):"));
-            ui.horizontal(|ui| {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_size(egui::vec2(400.0, 180.0));
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                        for (i, f) in c.files.iter().enumerate() {
-                            if ui.selectable_label(c.sel == Some(i), f.display().to_string()).clicked() {
-                                c.sel = Some(i);
+            crate::theme::label(ui, t!("파일 (위에서부터 차례로 이어 붙임)", "Files (joined top to bottom)"));
+            ui.horizontal_top(|ui| {
+                egui::Frame::group(ui.style()).corner_radius(6).show(ui, |ui| {
+                    ui.set_width(400.0);
+                    ui.set_min_height(180.0);
+                    egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            for (i, f) in c.files.iter().enumerate() {
+                                let s = f.display().to_string();
+                                let r = ui.add(Button::selectable(c.sel == Some(i), s.as_str()).truncate().min_size(egui::vec2(ui.available_width(), 0.0)));
+                                if r.on_hover_text(&s).clicked() {
+                                    c.sel = Some(i);
+                                }
                             }
-                        }
+                        });
                     });
                 });
                 ui.vertical(|ui| {
-                    if ui.button(t!("추가...", "Add...")).clicked() {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.style_mut().spacing.button_padding = egui::vec2(10.0, 4.0);
+                    if ui.add(crate::theme::secondary(t!("추가...", "Add..."))).clicked() {
                         if let Some(ps) = rfd::FileDialog::new().set_title(t!("파일 추가", "Add files")).pick_files() {
                             c.files.extend(ps);
                         }
@@ -410,18 +443,25 @@ impl App {
                     }
                 });
             });
-            ui.label(t!("출력 파일 이름:", "Output file:"));
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut c.out).desired_width(400.0));
-                if ui.button("...").clicked() {
+            ui.add_space(4.0);
+            crate::theme::form(ui, "concat_form", |ui| {
+                crate::theme::label(ui, t!("저장할 파일", "Output"));
+                if crate::theme::path_field(ui, &mut c.out, 340.0) {
                     if let Some(p) = rfd::FileDialog::new().set_title(t!("출력 파일 선택", "Choose output file")).save_file() {
                         c.out = p.display().to_string();
                     }
                 }
+                ui.end_row();
             });
-            go = ui.add_enabled(!c.files.is_empty() && !c.out.is_empty(), Button::new(t!("확인", "OK"))).clicked();
+            let ready = !c.files.is_empty() && !c.out.is_empty();
+            crate::theme::footer(ui, |ui| {
+                go = ui.add_enabled(ready, crate::theme::primary(ui, t!("연결", "Join"))).clicked();
+                if ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked() {
+                    cancel = true;
+                }
+            });
         });
-        self.tools.io.concat.open &= open;
+        self.tools.io.concat.open &= open && !cancel;
         if go {
             let c = &self.tools.io.concat;
             match FileOp::concat(c.files.clone(), &PathBuf::from(&c.out)) {
@@ -448,22 +488,23 @@ impl App {
         }
         let mut open = true;
         let mut go = false;
+        let mut cancel = false;
         let open_docs: Vec<PathBuf> = self.docs.iter().filter_map(|d| d.path.clone()).collect();
-        egui::Window::new(t!("안전하게 삭제 (Shredder)", "Shred files (secure delete)")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        crate::theme::dialog(t!("안전하게 삭제 (Shredder)", "Shred files (secure delete)")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             let s = &mut self.tools.io.shred;
-            ui.label(t!("삭제할 파일:", "Files to delete:"));
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            crate::theme::label(ui, t!("지울 파일", "Files"));
+            egui::Frame::group(ui.style()).corner_radius(6).show(ui, |ui| {
                 ui.set_min_size(egui::vec2(420.0, 100.0));
                 egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                     let mut remove = None;
                     for (i, f) in s.files.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            if ui.small_button("×").clicked() {
+                            if ui.add(crate::theme::icon_button(crate::theme::ICON_CLOSE, 9.0)).clicked() {
                                 remove = Some(i);
                             }
                             ui.label(f.display().to_string());
                             if open_docs.contains(f) {
-                                ui.colored_label(Color32::from_rgb(200, 120, 0), t!("(열려 있음)", "(open)"));
+                                ui.colored_label(ui.visuals().warn_fg_color, t!("(열려 있음)", "(open)"));
                             }
                         });
                     }
@@ -472,7 +513,10 @@ impl App {
                     }
                 });
             });
-            if ui.button(t!("파일 추가...", "Add files...")).clicked() {
+            if s.files.is_empty() {
+                crate::theme::note(ui, t!("아래 단추로 지울 파일을 고르세요.", "Choose the files to delete with the button below."));
+            }
+            if ui.add(crate::theme::secondary(t!("파일 추가...", "Add files..."))).clicked() {
                 if let Some(ps) = rfd::FileDialog::new().set_title(t!("파일 삭제 (변경 불가능)", "Files to delete (cannot be undone)")).pick_files() {
                     for p in ps {
                         if !s.files.contains(&p) {
@@ -481,19 +525,26 @@ impl App {
                     }
                 }
             }
-            ui.group(|ui| {
-                ui.label(t!("삭제 방법:", "Method:"));
-                ui.radio_value(&mut s.method, 0, t!("0으로 채우기 (1 패스)", "Zeros (1 pass)"));
-                ui.radio_value(&mut s.method, 1, t!("DoD 5220.22-M: 0x00, 0xFF, 무작위 (3 패스)", "DoD 5220.22-M: 0x00, 0xFF, random (3 passes)"));
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut s.method, 2, t!("의사 난수:", "Pseudo-random:"));
-                    ui.add_enabled(s.method == 2, egui::DragValue::new(&mut s.random_passes).range(1..=35).suffix(t!(" 패스", " passes")));
-                });
+            crate::theme::section(ui, t!("덮어쓰기 방법", "Overwrite method"));
+            ui.spacing_mut().item_spacing.y = 4.0;
+            crate::theme::pick(ui, &mut s.method, 0, t!("0으로 채우기 (1 패스)", "Zeros (1 pass)"));
+            crate::theme::pick(ui, &mut s.method, 1, t!("DoD 5220.22-M: 0x00, 0xFF, 무작위 (3 패스)", "DoD 5220.22-M: 0x00, 0xFF, random (3 passes)"));
+            ui.horizontal(|ui| {
+                crate::theme::pick(ui, &mut s.method, 2, t!("의사 난수", "Pseudo-random"));
+                ui.add_enabled(s.method == 2, egui::DragValue::new(&mut s.random_passes).range(1..=35).suffix(t!(" 패스", " passes")));
             });
-            ui.colored_label(Color32::RED, t!("삭제한 파일은 휴지통을 거치지 않으며 되돌릴 수 없습니다.", "Deleted files bypass the Recycle Bin and cannot be recovered."));
-            go = ui.add_enabled(!s.files.is_empty(), Button::new(t!("삭제", "Delete"))).clicked();
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.add_space(4.0);
+            crate::theme::callout(ui, true, |ui| ui.label(t!("지운 파일은 휴지통을 거치지 않으며 되돌릴 수 없습니다.", "Deleted files bypass the Recycle Bin and cannot be recovered.")));
+            let any = !s.files.is_empty();
+            crate::theme::footer(ui, |ui| {
+                go = ui.add_enabled(any, crate::theme::danger(ui, t!("삭제...", "Delete..."))).clicked();
+                if ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked() {
+                    cancel = true;
+                }
+            });
         });
-        self.tools.io.shred.open &= open;
+        self.tools.io.shred.open &= open && !cancel;
         if go {
             self.tools.io.shred.confirm = true;
         }
@@ -501,17 +552,26 @@ impl App {
             let n = self.tools.io.shred.files.len();
             let opened = self.tools.io.shred.files.iter().filter(|f| open_docs.contains(f)).count();
             let mut choice = None;
-            let m = egui::Modal::new(egui::Id::unique("shred_confirm")).show(ctx, |ui| {
-                ui.heading(t!("안전하게 삭제", "Shred files"));
-                ui.label(tf!("{n}개 파일을 덮어쓴 뒤 삭제합니다. 되돌릴 수 없습니다. 계속할까요?", "Overwrite and delete {n} files? This cannot be undone. Continue?"));
+            let m = crate::theme::modal(ctx, "shred_confirm").show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(egui::RichText::new(t!("안전하게 삭제", "Shred files")).size(16.0).strong());
+                ui.add_space(8.0);
+                let files = if n == 1 { "file" } else { "files" };
+                ui.add(egui::Label::new(tf!("{n}개 파일을 덮어쓴 뒤 삭제합니다. 되돌릴 수 없습니다. 계속할까요?", "Overwrite and delete {n} {files}? This cannot be undone. Continue?")).wrap());
                 if opened > 0 {
-                    ui.colored_label(Color32::from_rgb(200, 120, 0), tf!("이 중 {opened}개는 열려 있습니다. 저장하지 않은 변경 내용과 함께 먼저 닫습니다.", "{opened} of them are open. They will be closed first, discarding unsaved changes."));
+                    crate::theme::callout(ui, true, |ui| ui.label(if n == 1 {
+                        t!("이 파일은 열려 있습니다. 저장하지 않은 변경 내용과 함께 먼저 닫습니다.", "The file is open. It will be closed first, discarding unsaved changes.").to_string()
+                    } else if opened == 1 {
+                        t!("이 중 1개는 열려 있습니다. 저장하지 않은 변경 내용과 함께 먼저 닫습니다.", "1 of them is open. It will be closed first, discarding unsaved changes.").to_string()
+                    } else {
+                        tf!("이 중 {opened}개는 열려 있습니다. 저장하지 않은 변경 내용과 함께 먼저 닫습니다.", "{opened} of them are open. They will be closed first, discarding unsaved changes.")
+                    }));
                 }
-                ui.horizontal(|ui| {
-                    if ui.button(t!("삭제", "Delete")).clicked() {
+                crate::theme::footer(ui, |ui| {
+                    if ui.add(crate::theme::danger(ui, t!("삭제", "Delete"))).clicked() {
                         choice = Some(true);
                     }
-                    if ui.button(t!("취소", "Cancel")).clicked() {
+                    if ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked() {
                         choice = Some(false);
                     }
                 });
@@ -548,41 +608,43 @@ impl App {
         }
         let mut open = true;
         let before = self.cfg.export;
-        egui::Window::new(t!("내보내기 설정", "Export settings")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        let mut close = false;
+        crate::theme::dialog(t!("내보내기 설정", "Export settings")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             let e = &mut self.cfg.export;
-            ui.group(|ui| {
-                ui.label(t!("소스 코드", "Source code"));
-                ui.horizontal(|ui| {
-                    ui.label(t!("줄당 바이트 수:", "Bytes per line:"));
-                    ui.add(egui::DragValue::new(&mut e.src_bytes_per_line).range(1..=4096));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(t!("줄당 문자 수:", "Characters per line:"));
-                    ui.add(egui::DragValue::new(&mut e.src_chars_per_line).range(10..=4096));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(t!("줄바꿈 기준:", "Wrap by:"));
-                    ui.radio_value(&mut e.src_wrap_by_chars, false, t!("바이트 수", "bytes"));
-                    ui.radio_value(&mut e.src_wrap_by_chars, true, t!("문자 수", "characters"));
+            crate::theme::section(ui, t!("소스 코드", "Source code"));
+            crate::theme::form(ui, "exp_src", |ui| {
+                crate::theme::label(ui, t!("줄 바꿈 기준", "Wrap by"));
+                crate::theme::segmented(ui, &mut e.src_wrap_by_chars, &[(false, t!("바이트 수", "Bytes")), (true, t!("문자 수", "Characters"))]);
+                ui.end_row();
+                crate::theme::label(ui, t!("줄당 바이트", "Bytes per line"));
+                ui.add_enabled(!e.src_wrap_by_chars, egui::DragValue::new(&mut e.src_bytes_per_line).range(1..=4096));
+                ui.end_row();
+                crate::theme::label(ui, t!("줄당 문자", "Characters per line"));
+                ui.add_enabled(e.src_wrap_by_chars, egui::DragValue::new(&mut e.src_chars_per_line).range(10..=4096));
+                ui.end_row();
+            });
+            ui.add_space(4.0);
+            crate::theme::section(ui, t!("줄당 바이트", "Bytes per line"));
+            crate::theme::form(ui, "exp_hex", |ui| {
+                crate::theme::label(ui, "Motorola S-Record");
+                ui.add(egui::DragValue::new(&mut e.srec_bytes_per_line).range(1..=250));
+                ui.end_row();
+                crate::theme::label(ui, "Intel Hex");
+                ui.add(egui::DragValue::new(&mut e.ihex_bytes_per_line).range(1..=255));
+                ui.end_row();
+            });
+            crate::theme::footer(ui, |ui| {
+                if ui.add(crate::theme::primary(ui, t!("닫기", "Close"))).clicked() {
+                    close = true;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if ui.add(crate::theme::secondary(t!("기본값으로", "Defaults"))).clicked() {
+                        *e = crate::export::Opts::default();
+                    }
                 });
             });
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(t!("Motorola S-Record 줄당 바이트 수:", "Motorola S-Record bytes per line:"));
-                    ui.add(egui::DragValue::new(&mut e.srec_bytes_per_line).range(1..=250));
-                });
-            });
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(t!("Intel Hex 줄당 바이트 수:", "Intel Hex bytes per line:"));
-                    ui.add(egui::DragValue::new(&mut e.ihex_bytes_per_line).range(1..=255));
-                });
-            });
-            if ui.button(t!("기본값으로", "Defaults")).clicked() {
-                *e = crate::export::Opts::default();
-            }
         });
-        self.tools.io.export_settings &= open;
+        self.tools.io.export_settings &= open && !close;
         if self.cfg.export != before {
             self.cfg.save();
         }

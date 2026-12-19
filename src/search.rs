@@ -99,6 +99,10 @@ impl Default for Params {
 #[derive(Clone, Debug)]
 pub struct Pattern {
     classes: Vec<[u64; 4]>,
+    /// UTF-16 case-insensitive: the code units allowed at each 2-byte position. The byte
+    /// classes alone would also let the low byte of one variant pair with the high byte of
+    /// another (a false match), so each unit is checked as a whole.
+    units: Option<Vec<Vec<u16>>>,
 }
 
 impl Pattern {
@@ -112,6 +116,7 @@ impl Pattern {
                     c
                 })
                 .collect(),
+            units: None,
         }
     }
 
@@ -126,6 +131,12 @@ impl Pattern {
     #[inline]
     fn matches_at(&self, data: &[u8]) -> bool {
         self.classes.iter().zip(data).all(|(c, &b)| c[(b >> 6) as usize] & (1 << (b & 63)) != 0)
+            && self.units.as_ref().is_none_or(|units| {
+                units.iter().enumerate().all(|(k, alts)| {
+                    let u = u16::from_le_bytes([data[2 * k], data[2 * k + 1]]);
+                    alts.contains(&u)
+                })
+            })
     }
 }
 
@@ -270,6 +281,16 @@ fn text_bytes(s: &str, p: &Params, table: &CharTable, enc: Encoding) -> Result<V
     }
 }
 
+/// The other-case forms of `c` that are a single character (ß → "SS" is not a byte-for-byte
+/// variant and must not be used: it would let 'S' match where ß is).
+fn case_variants(c: char) -> impl Iterator<Item = char> {
+    fn one(mut it: impl Iterator<Item = char>) -> Option<char> {
+        let first = it.next()?;
+        it.next().is_none().then_some(first)
+    }
+    one(c.to_lowercase()).into_iter().chain(one(c.to_uppercase()))
+}
+
 /// 검색어를 패턴(여러 개일 수 있음)으로.
 pub fn build_patterns(input: &str, p: &Params, table: &CharTable, enc: Encoding) -> Result<Vec<Pattern>, String> {
     if input.is_empty() {
@@ -286,7 +307,7 @@ pub fn build_patterns(input: &str, p: &Params, table: &CharTable, enc: Encoding)
                 match p.text_enc {
                     TextEnc::Current => {
                         for (i, c) in input.chars().enumerate() {
-                            for alt in c.to_lowercase().chain(c.to_uppercase()) {
+                            for alt in case_variants(c) {
                                 if let Some(b) = table.encode(alt).or_else(|| (enc != Encoding::Ebcdic && (alt as u32) < 0x80).then_some(alt as u8)) {
                                     pat.add(i, b);
                                 }
@@ -295,21 +316,30 @@ pub fn build_patterns(input: &str, p: &Params, table: &CharTable, enc: Encoding)
                     }
                     TextEnc::Utf16Le => {
                         let mut i = 0;
+                        let mut units: Vec<Vec<u16>> = Vec::new();
                         for c in input.chars() {
-                            let n = c.len_utf16();
-                            if n == 1 {
-                                for alt in c.to_lowercase().chain(c.to_uppercase()) {
+                            let mut buf = [0u16; 2];
+                            let own = c.encode_utf16(&mut buf).to_vec();
+                            let mut alts = vec![own[0]];
+                            if own.len() == 1 {
+                                for alt in case_variants(c) {
                                     if alt.len_utf16() == 1 {
-                                        let mut buf = [0u16; 1];
-                                        alt.encode_utf16(&mut buf);
-                                        let [lo, hi] = buf[0].to_le_bytes();
+                                        let mut b = [0u16; 1];
+                                        alt.encode_utf16(&mut b);
+                                        let [lo, hi] = b[0].to_le_bytes();
                                         pat.add(i, lo);
                                         pat.add(i + 1, hi);
+                                        alts.push(b[0]);
                                     }
                                 }
                             }
-                            i += 2 * n;
+                            units.push(alts);
+                            for &u in &own[1..] {
+                                units.push(vec![u]);
+                            }
+                            i += 2 * own.len();
                         }
+                        pat.units = Some(units);
                     }
                 }
             }
@@ -360,7 +390,8 @@ pub fn build_replacement(input: &str, p: &Params, table: &CharTable, enc: Encodi
     }
 }
 
-const CHUNK: u64 = 4 << 20;
+/// Bytes read per step. Tests use a tiny chunk so that matches cross chunk edges often.
+const CHUNK: u64 = if cfg!(test) { 37 } else { 4 << 20 };
 
 /// 프레임마다 조금씩 진행하는 검색 작업.
 pub struct SearchJob {
@@ -414,8 +445,10 @@ impl SearchJob {
                         break;
                     }
                 }
-                let n = CHUNK.min(len - self.pos);
-                let read_len = (n + self.max_len as u64 - 1).min(len - self.pos);
+                // 한 번에 읽는 범위는 읽을 수 있는 구간 안으로 (빈 곳은 0으로 읽혀 가짜 일치가 생긴다)
+                let lim = buf.data_span(self.pos, false).1.max(self.pos + 1).min(len);
+                let n = CHUNK.min(lim - self.pos);
+                let read_len = (n + self.max_len as u64 - 1).min(lim - self.pos);
                 let Ok(data) = buf.read_vec(self.pos, read_len) else {
                     self.done = true;
                     break;
@@ -451,8 +484,9 @@ impl SearchJob {
                         break;
                     }
                 }
-                let s = self.pos.saturating_sub(CHUNK);
-                let read_end = (self.pos + self.max_len as u64 - 1).min(len);
+                let (lo, hi) = buf.data_span(self.pos, true);
+                let s = self.pos.saturating_sub(CHUNK).max(lo.min(self.pos - 1));
+                let read_end = (self.pos + self.max_len as u64 - 1).min(hi.max(self.pos)).min(len);
                 let Ok(data) = buf.read_vec(s, read_end - s) else {
                     self.done = true;
                     break;
@@ -475,6 +509,154 @@ impl SearchJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 프로세스 메모리처럼 빈 곳이 있는 소스: 빈 곳은 0으로 읽히지만 검색에 걸리면 안 된다.
+    struct Holes;
+    impl crate::source::DataSource for Holes {
+        fn len(&self) -> u64 {
+            64
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            for (k, b) in buf.iter_mut().enumerate() {
+                let o = offset + k as u64;
+                *b = if (16..32).contains(&o) || (48..64).contains(&o) { 0xAA } else { 0 };
+            }
+            Ok(buf.len())
+        }
+        fn data_ranges(&self) -> Option<&[(u64, u64)]> {
+            Some(&[(16, 32), (48, 64)])
+        }
+    }
+
+    #[test]
+    fn search_skips_unreadable_holes() {
+        let mut t = PieceTable::new(Box::new(Holes));
+        // 00 00은 빈 곳에만 있다
+        let mut j = SearchJob::new(vec![Pattern::exact(&[0, 0])], 0, true, true);
+        j.step(&mut t, u64::MAX);
+        assert!(j.results.is_empty(), "{:?}", j.results);
+        let mut j = SearchJob::new(vec![Pattern::exact(&[0, 0])], 64, false, false);
+        j.step(&mut t, u64::MAX);
+        assert_eq!(j.found, None);
+        // AA AA는 두 구간 모두에서 찾는다 (구간 끝을 넘는 일치는 없다)
+        let mut j = SearchJob::new(vec![Pattern::exact(&[0xAA, 0xAA])], 0, true, true);
+        j.step(&mut t, u64::MAX);
+        assert_eq!(j.results.len(), 16);
+        assert_eq!(j.results.first(), Some(&(16, 2)));
+        assert_eq!(j.results.last(), Some(&(62, 2)));
+        let mut j = SearchJob::new(vec![Pattern::exact(&[0xAA, 0xAA])], 64, false, false);
+        j.step(&mut t, u64::MAX);
+        assert_eq!(j.found, Some((62, 2)));
+        let mut j = SearchJob::new(vec![Pattern::exact(&[0xAA, 0xAA])], 48, false, false);
+        j.step(&mut t, u64::MAX);
+        assert_eq!(j.found, Some((30, 2)));
+    }
+
+    fn table_of(data: &[u8]) -> PieceTable {
+        struct Mem(Vec<u8>);
+        impl crate::source::DataSource for Mem {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                let o = (offset as usize).min(self.0.len());
+                let n = buf.len().min(self.0.len() - o);
+                buf[..n].copy_from_slice(&self.0[o..o + n]);
+                Ok(n)
+            }
+        }
+        PieceTable::new(Box::new(Mem(data.to_vec())))
+    }
+
+    fn run(j: &mut SearchJob, t: &mut PieceTable) {
+        // Small budgets: the job stops and resumes many times, like it does across frames
+        while !j.done {
+            j.step(t, 50);
+        }
+    }
+
+    /// Forward, backward and find-all against a plain scan, on data full of near-matches, with
+    /// several patterns of different lengths, a tiny read chunk (matches cross chunk edges) and
+    /// edits in the table (matches cross piece edges).
+    #[test]
+    fn search_matches_plain_scan() {
+        let mut seed = 0xACE1u64;
+        let mut rnd = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m.max(1)
+        };
+        for _ in 0..300 {
+            let n = rnd(400) as usize;
+            let mut data: Vec<u8> = (0..n).map(|_| b"ABab"[rnd(4) as usize]).collect();
+            let mut t = table_of(&data);
+            // A few edits so the data is spread over pieces
+            for _ in 0..rnd(6) {
+                let len = data.len() as u64;
+                let off = rnd(len + 1);
+                let del = rnd(3).min(len - off);
+                let ins: Vec<u8> = (0..rnd(4)).map(|_| b"ABab"[rnd(4) as usize]).collect();
+                t.replace(off, del, &ins, 0, 0);
+                data.splice(off as usize..(off + del) as usize, ins);
+            }
+            let pats: Vec<Pattern> = (0..1 + rnd(3)).map(|_| Pattern::exact(&(0..1 + rnd(5)).map(|_| b"ABab"[rnd(4) as usize]).collect::<Vec<u8>>())).collect();
+            let at = |i: usize| pats.iter().filter(|p| i + p.len() <= data.len() && p.matches_at(&data[i..])).map(|p| p.len()).max();
+            let len = data.len() as u64;
+            let start = rnd(len + 1);
+            // Forward: first match starting at or after `start`
+            let want = (start as usize..data.len()).find_map(|i| at(i).map(|m| (i as u64, m)));
+            let mut j = SearchJob::new(pats.clone(), start, true, false);
+            run(&mut j, &mut t);
+            assert_eq!(j.found, want, "forward from {start} in {:?}", String::from_utf8_lossy(&data));
+            // Backward: last match starting before `start`
+            let want = (0..start as usize).rev().find_map(|i| at(i).map(|m| (i as u64, m)));
+            let mut j = SearchJob::new(pats.clone(), start, false, false);
+            run(&mut j, &mut t);
+            assert_eq!(j.found, want, "backward from {start} in {:?}", String::from_utf8_lossy(&data));
+            // Find all: non-overlapping, left to right from `start`
+            let mut want = Vec::new();
+            let mut i = start as usize;
+            while i < data.len() {
+                match at(i) {
+                    Some(m) => {
+                        want.push((i as u64, m));
+                        i += m;
+                    }
+                    None => i += 1,
+                }
+            }
+            let mut j = SearchJob::new(pats.clone(), start, true, true);
+            run(&mut j, &mut t);
+            assert_eq!(j.results, want, "find all from {start}");
+        }
+    }
+
+    /// Case-insensitive text: real other-case forms only, never a mix of two characters' bytes.
+    #[test]
+    fn case_insensitive_has_no_false_matches() {
+        let table = CharTable::new(Encoding::Ansi);
+        let p = Params { case_sensitive: false, ..Default::default() };
+        let find = |pats: &[Pattern], data: &[u8]| {
+            let mut t = table_of(data);
+            let mut j = SearchJob::new(pats.to_vec(), 0, true, true);
+            run(&mut j, &mut t);
+            j.results.iter().map(|r| r.0).collect::<Vec<_>>()
+        };
+        // 8-bit: "straße" must not match "strasse"-like bytes where ß is, nor "STRASE"
+        let pats = build_patterns("straße", &p, &table, Encoding::Ansi).unwrap();
+        assert_eq!(find(&pats, b"xxSTRA\xDFExxstraSexx"), vec![2]);
+        let pats = build_patterns("é", &p, &table, Encoding::Ansi).unwrap();
+        assert_eq!(find(&pats, b"e\xE9\xC9E"), vec![1, 2]);
+        // UTF-16: Kelvin sign K (U+212A) lowercases to 'k'; its bytes must not pair with others
+        let u16 = Params { text_enc: TextEnc::Utf16Le, ..p.clone() };
+        let pats = build_patterns("\u{212A}", &u16, &table, Encoding::Ansi).unwrap();
+        let data: Vec<u8> = ["\u{212A}", "k", "\u{216B}", "*"].iter().flat_map(|s| s.encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
+        assert_eq!(find(&pats, &data), vec![0, 2], "Kelvin sign and k, not U+216B or '*'");
+        let pats = build_patterns("Ab", &u16, &table, Encoding::Ansi).unwrap();
+        let data: Vec<u8> = "aB AB ab A\u{100}".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(find(&pats, &data), vec![0, 6, 12]);
+    }
 
     #[test]
     fn int_encoding() {

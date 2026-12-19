@@ -62,7 +62,7 @@ impl Tb {
     fn icon(self) -> &'static str {
         match self {
             Tb::New => "\u{E8A5}",
-            Tb::Open => "\u{E8E5}",
+            Tb::Open => "\u{E838}",
             Tb::Save => "\u{E74E}",
             Tb::SaveAll => "\u{E78C}",
             Tb::Cut => "\u{E8C6}",
@@ -108,7 +108,8 @@ impl Tb {
 
 pub fn default_items() -> Vec<Tb> {
     use Tb::*;
-    vec![New, Open, Save, SaveAll, Sep, Cut, Copy, Paste, Sep, Undo, Redo, Sep, Find, Replace, Goto, Sep, OpenDisk, OpenRam]
+    // 자주 쓰는 것만: 나머지는 메뉴와 단축키에 있고, '툴바 사용자 지정'으로 더할 수 있다
+    vec![New, Open, Save, Sep, Undo, Redo, Sep, Find, Goto]
 }
 
 pub fn parse_items(s: &str) -> Vec<Tb> {
@@ -198,16 +199,33 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut run = None;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(4.0);
             for t in items {
                 if t == Tb::Sep {
-                    ui.separator();
+                    // 짧은 세로 가는 선 (단추 높이의 절반쯤)
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(13.0, 28.0), egui::Sense::hover());
+                    let col = crate::theme::tokens(ui.visuals().dark_mode).border;
+                    ui.painter().vline(r.center().x.round() + 0.5, egui::Rangef::new(r.center().y - 8.0, r.center().y + 8.0), egui::Stroke::new(1.0, col));
                     continue;
                 }
-                let b = Button::new(RichText::new(t.icon()).size(16.0).family(egui::FontFamily::Name("icons".into()))).frame(false).min_size(egui::vec2(26.0, 22.0));
+                let b = Button::new(RichText::new(t.icon()).size(16.0).family(egui::FontFamily::Name("icons".into()))).frame_when_inactive(false).min_size(egui::vec2(32.0, 28.0));
                 if ui.add_enabled(self.tb_enabled(t), b).on_hover_text(t.label()).on_disabled_hover_text(t.label()).clicked() {
                     run = Some(t);
                 }
             }
+            // 오른쪽 끝: 구조 패널 켜고 끄기, 설정
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                let icon = |g: &str| Button::new(RichText::new(g).size(16.0).family(egui::FontFamily::Name("icons".into()))).frame_when_inactive(false).min_size(egui::vec2(32.0, 28.0));
+                if ui.add(icon("\u{E713}")).on_hover_text(t!("설정", "Options")).clicked() {
+                    run = Some(Tb::Options);
+                }
+                let on = self.tools.structure.show;
+                if ui.add(icon("\u{E8A0}").selected(on)).on_hover_text(t!("구조 패널", "Structure panel")).clicked() {
+                    self.tools.structure.show = !on;
+                }
+            });
         });
         if let Some(t) = run {
             self.run_tb(t, &ctx);
@@ -280,12 +298,8 @@ impl App {
         let (mut add, mut remove, mut up, mut down, mut reset, mut ok, mut cancel) = (false, false, false, false, false, false, false);
         let mut open = true;
         let col = egui::vec2(250.0, 330.0);
-        egui::Window::new(t!("도구 모음 사용자 지정", "Customize toolbar"))
+        crate::theme::dialog(t!("도구 모음 사용자 지정", "Customize toolbar"))
             .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 ui.horizontal_top(|ui| {
                     // 왼쪽: 사용할 수 있는 버튼 (이미 있는 것은 흐리게)
@@ -328,15 +342,14 @@ impl App {
                         });
                     });
                 });
-                ui.label(RichText::new(t!("두 번 클릭해도 추가/빼기가 됩니다. ✓ 표시는 이미 도구 모음에 있는 버튼입니다.", "Double-click also adds or removes. ✓ marks buttons already on the toolbar.")).weak());
-                ui.separator();
-                ui.horizontal(|ui| {
-                    up = ui.button(t!("위로", "Move up")).clicked();
-                    down = ui.button(t!("아래로", "Move down")).clicked();
-                    reset = ui.button(t!("기본값", "Reset")).clicked();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        cancel = ui.button(t!("취소", "Cancel")).clicked();
-                        ok = ui.button(t!("확인", "OK")).clicked();
+                crate::theme::note(ui, t!("두 번 클릭해도 추가/빼기가 됩니다. ✓ 표시는 이미 도구 모음에 있는 버튼입니다.", "Double-click also adds or removes. ✓ marks buttons already on the toolbar."));
+                crate::theme::footer(ui, |ui| {
+                    ok = ui.add(crate::theme::primary(ui, t!("확인", "OK"))).clicked();
+                    cancel = ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        up = ui.button(t!("위로", "Move up")).clicked();
+                        down = ui.button(t!("아래로", "Move down")).clicked();
+                        reset = ui.button(t!("기본값", "Reset")).clicked();
                     });
                 });
             });

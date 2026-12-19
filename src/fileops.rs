@@ -4,6 +4,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::outfile::OutFile;
+
 const CHUNK: usize = 4 << 20;
 
 /// 부분 파일 이름 패턴.
@@ -105,8 +107,8 @@ impl Rng {
 }
 
 pub enum FileOp {
-    Split { src: File, base: PathBuf, pattern: NamePattern, part: u64, size: u64, pos: u64, total: u64, out: Option<(File, u64)>, created: Vec<PathBuf> },
-    Concat { inputs: Vec<PathBuf>, idx: usize, cur: Option<File>, out: File, out_path: PathBuf, done_bytes: u64, total: u64 },
+    Split { src: File, base: PathBuf, pattern: NamePattern, part: u64, size: u64, pos: u64, total: u64, out: Option<(OutFile, u64)>, created: Vec<PathBuf> },
+    Concat { inputs: Vec<PathBuf>, idx: usize, cur: Option<File>, out: Option<OutFile>, out_path: PathBuf, done_bytes: u64, total: u64 },
     Shred { files: Vec<PathBuf>, idx: usize, passes: Vec<Pass>, pass: usize, file: Option<(File, u64)>, pos: u64, rng: Rng, done_bytes: u64, total: u64, deleted: Vec<PathBuf> },
 }
 
@@ -138,7 +140,7 @@ impl FileOp {
             }
             total += std::fs::metadata(p)?.len();
         }
-        let out = File::create(out_path)?;
+        let out = Some(OutFile::create(out_path)?);
         Ok(FileOp::Concat { inputs, idx: 0, cur: None, out, out_path: out_path.to_path_buf(), done_bytes: 0, total })
     }
 
@@ -182,11 +184,12 @@ impl FileOp {
             match self {
                 FileOp::Split { src, base, pattern, part, size, pos, total, out, created } => {
                     if *pos >= *total && out.is_none() && !(created.is_empty() && *total == 0) {
-                        return Ok(Some(tf!("{}개 파일로 분할했습니다.", "Split into {} files.", created.len())));
+                        let (n, fe) = (created.len(), files_en(created.len()));
+                        return Ok(Some(tf!("{n}개 파일로 분할했습니다.", "Split into {fe}.")));
                     }
                     if out.is_none() {
                         let p = pattern.path(base, *part);
-                        out.replace((File::create(&p)?, 0));
+                        out.replace((OutFile::create(&p)?, 0));
                         created.push(p);
                         *part += 1;
                     }
@@ -200,17 +203,21 @@ impl FileOp {
                     *pos += want as u64;
                     used += want as u64 + 1;
                     if *written >= *size || *pos >= *total {
-                        out.take().unwrap().0.sync_all()?;
+                        out.take().unwrap().0.commit()?;
                         if *pos >= *total {
-                            return Ok(Some(tf!("{}개 파일로 분할했습니다.", "Split into {} files.", created.len())));
+                            let (n, fe) = (created.len(), files_en(created.len()));
+                            return Ok(Some(tf!("{n}개 파일로 분할했습니다.", "Split into {fe}.")));
                         }
                     }
                 }
                 FileOp::Concat { inputs, idx, cur, out, out_path, done_bytes, .. } => {
                     if cur.is_none() {
                         if *idx >= inputs.len() {
-                            out.sync_all()?;
-                            return Ok(Some(tf!("{}개 파일을 {}(으)로 연결했습니다.", "Concatenated {} files into {}.", inputs.len(), out_path.display())));
+                            if let Some(o) = out.take() {
+                                o.commit()?;
+                            }
+                            let (n, fe, p) = (inputs.len(), files_en(inputs.len()), out_path.display());
+                            return Ok(Some(tf!("{n}개 파일을 {p}(으)로 연결했습니다.", "Concatenated {fe} into {p}.")));
                         }
                         *cur = Some(File::open(&inputs[*idx])?);
                         *idx += 1;
@@ -219,7 +226,7 @@ impl FileOp {
                     if n == 0 {
                         *cur = None;
                     } else {
-                        out.write_all(&buf[..n])?;
+                        out.as_mut().expect("finished").write_all(&buf[..n])?;
                         *done_bytes += n as u64;
                     }
                     used += n as u64 + 1;
@@ -227,7 +234,8 @@ impl FileOp {
                 FileOp::Shred { files, idx, passes, pass, file, pos, rng, done_bytes, deleted, .. } => {
                     if file.is_none() {
                         if *idx >= files.len() {
-                            return Ok(Some(tf!("{}개 파일을 안전하게 삭제했습니다.", "Shredded {} files.", deleted.len())));
+                            let (n, fe) = (deleted.len(), files_en(deleted.len()));
+                            return Ok(Some(tf!("{n}개 파일을 안전하게 삭제했습니다.", "Shredded {fe}.")));
                         }
                         let p = &files[*idx];
                         let meta = std::fs::symlink_metadata(p)?;
@@ -351,4 +359,9 @@ mod tests {
         assert_eq!(left.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// "1 file" / "3 files" for the English messages
+fn files_en(n: usize) -> String {
+    if n == 1 { "1 file".into() } else { format!("{n} files") }
 }

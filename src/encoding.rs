@@ -108,10 +108,6 @@ impl CharTable {
             .collect();
         (s, filtered)
     }
-
-    pub fn encode_str(&self, s: &str) -> Vec<u8> {
-        s.chars().map(|c| self.encode(c).unwrap_or(b'?')).collect()
-    }
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ pub struct Config {
     pub lang: Option<crate::i18n::Lang>,
     pub pal_light: Palette,
     pub pal_dark: Palette,
-    /// Editor font family; empty = Consolas
+    /// Editor font family; empty = Cascadia Mono (or Consolas without it)
     pub font_name: String,
     pub insp_items: Vec<InspItem>,
     pub warn_filtered_clip: bool,
@@ -39,11 +39,15 @@ pub struct Config {
     pub dock_inspector: String,
     pub dock_results: String,
     pub dock_sections: String,
+    pub dock_structure: String,
+    /// Main window's restored rectangle (left, top, right, bottom; Windows placement units) and maximized state
+    pub window: Option<[i32; 4]>,
+    pub window_max: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { view: ViewSettings::default(), recent: Vec::new(), make_backup: false, confirm_resize: false, dark: false, export: crate::export::Opts::default(), disk_write_warn: true, disk_ro_default: true, ram_fold: true, recent_images: Vec::new(), lang: None, pal_light: Palette::light(), pal_dark: Palette::dark(), font_name: String::new(), insp_items: default_insp_items(), warn_filtered_clip: true, warn_filtered_sel: true, first_maximized: true, multi_instance: false, show_std_toolbar: true, show_fmt_toolbar: true, toolbar_items: String::new(), dock_inspector: "right".into(), dock_results: "bottom".into(), dock_sections: "left".into() }
+        Self { view: ViewSettings::default(), recent: Vec::new(), make_backup: false, confirm_resize: false, dark: false, export: crate::export::Opts::default(), disk_write_warn: true, disk_ro_default: true, ram_fold: true, recent_images: Vec::new(), lang: None, pal_light: Palette::light(), pal_dark: Palette::dark(), font_name: String::new(), insp_items: default_insp_items(), warn_filtered_clip: true, warn_filtered_sel: true, first_maximized: true, multi_instance: false, show_std_toolbar: true, show_fmt_toolbar: false, toolbar_items: String::new(), dock_inspector: "right".into(), dock_results: "bottom".into(), dock_sections: "left".into(), dock_structure: "left".into(), window: None, window_max: false }
     }
 }
 
@@ -111,6 +115,9 @@ impl Config {
         if let Some(x) = map.get("font_size").and_then(|s| s.parse().ok()) {
             v.font_size = x;
         }
+        if let Some(x) = map.get("line_spacing").and_then(|s| s.parse::<f32>().ok()) {
+            v.line_spacing = x.clamp(1.2, 2.5);
+        }
         c.make_backup = map.get("make_backup") == Some(&"1");
         c.confirm_resize = map.get("confirm_resize") == Some(&"1");
         c.dark = map.get("dark") == Some(&"1");
@@ -138,10 +145,10 @@ impl Config {
         c.ram_fold = map.get("ram_fold") != Some(&"0");
         c.lang = map.get("lang").and_then(|s| crate::i18n::Lang::from_key(s));
         if let Some(p) = map.get("colors_light") {
-            c.pal_light = Palette::parse(p, Palette::light());
+            c.pal_light = Palette::parse(p, Palette::light()).upgrade(false);
         }
         if let Some(p) = map.get("colors_dark") {
-            c.pal_dark = Palette::parse(p, Palette::dark());
+            c.pal_dark = Palette::parse(p, Palette::dark()).upgrade(true);
         }
         c.font_name = map.get("font").map(|s| s.to_string()).unwrap_or_default();
         if let Some(s) = map.get("inspector_types") {
@@ -152,13 +159,20 @@ impl Config {
         let st = |k: &str| map.get(k).map(|s| s.to_string());
         c.first_maximized = map.get("first_maximized") != Some(&"0");
         c.multi_instance = map.get("multi_instance") == Some(&"1");
+        c.window = map.get("window").and_then(|s| {
+            let v: Vec<i32> = s.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            (v.len() == 4 && v[2] > v[0] && v[3] > v[1]).then(|| [v[0], v[1], v[2], v[3]])
+        });
+        c.window_max = map.get("window_max") == Some(&"1");
         c.show_std_toolbar = map.get("toolbar_standard") != Some(&"0");
-        c.show_fmt_toolbar = map.get("toolbar_format") != Some(&"0");
+        // The view settings moved to the status bar, so the Format toolbar starts hidden (new key: the old one was always saved as 1)
+        c.show_fmt_toolbar = map.get("toolbar_view") == Some(&"1");
         c.toolbar_items = st("toolbar_items").unwrap_or_default();
         let dock = |k: &str, d: &str| st(k).filter(|s| ["left", "right", "bottom", "float"].contains(&s.as_str())).unwrap_or_else(|| d.into());
         c.dock_inspector = dock("dock_inspector", "right");
         c.dock_results = dock("dock_results", "bottom");
         c.dock_sections = dock("dock_sections", "left");
+        c.dock_structure = dock("dock_structure", "left");
         c    }
 
     pub fn save(&self) {
@@ -190,7 +204,7 @@ impl Config {
         );
         s += &format!("encoding={}\n", v.encoding.key());
         s += &format!("upper_hex={}\n", b(v.upper_hex));
-        s += &format!("font_size={}\n", v.font_size);
+        s += &format!("font_size={}\nline_spacing={}\n", v.font_size, v.line_spacing);
         s += &format!("make_backup={}\n", b(self.make_backup));
         s += &format!("confirm_resize={}\n", b(self.confirm_resize));
         s += &format!("dark={}\n", b(self.dark));
@@ -208,8 +222,11 @@ impl Config {
         s += &format!("inspector_types={}\n", insp_to_string(&self.insp_items));
         s += &format!("warn_filtered_clip={}\nwarn_filtered_sel={}\n", b(self.warn_filtered_clip), b(self.warn_filtered_sel));
         s += &format!("first_maximized={}\nmulti_instance={}\n", b(self.first_maximized), b(self.multi_instance));
-        s += &format!("toolbar_standard={}\ntoolbar_format={}\ntoolbar_items={}\n", b(self.show_std_toolbar), b(self.show_fmt_toolbar), self.toolbar_items);
-        s += &format!("dock_inspector={}\ndock_results={}\ndock_sections={}\n", self.dock_inspector, self.dock_results, self.dock_sections);
+        s += &format!("toolbar_standard={}\ntoolbar_view={}\ntoolbar_items={}\n", b(self.show_std_toolbar), b(self.show_fmt_toolbar), self.toolbar_items);
+        s += &format!("dock_inspector={}\ndock_results={}\ndock_sections={}\ndock_structure={}\n", self.dock_inspector, self.dock_results, self.dock_sections, self.dock_structure);
+        if let Some([l, t, r, bt]) = self.window {
+            s += &format!("window={l},{t},{r},{bt}\nwindow_max={}\n", b(self.window_max));
+        }
         let _ = std::fs::write(p, s);
     }
 

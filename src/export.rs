@@ -91,10 +91,6 @@ impl Format {
     fn is_ihex(self) -> bool {
         matches!(self, Format::IHex16 | Format::IHex20 | Format::IHex32)
     }
-    /// 텍스트로 클립보드에 넣을 수 있는지 (RAW만 이진).
-    pub fn is_text(self) -> bool {
-        self != Format::Raw
-    }
 }
 
 /// 설정의 내보내기 탭.
@@ -148,7 +144,9 @@ pub struct Exporter {
     records: u64,
     upper: Option<u64>,
     started: bool,
+    /// 오프셋 칸 폭(머리글 포함)과 숫자 자릿수
     off_digits: usize,
+    num_digits: usize,
 }
 
 const CHUNK: u64 = 1 << 20;
@@ -174,6 +172,8 @@ impl Exporter {
             OffsetBase::Dec => meta.end.max(1).to_string().len().max(10),
             OffsetBase::Oct => format!("{:o}", meta.end.max(1)).len().max(11),
         };
+        // 머리글 "Offset(h)"와 데이터 열이 맞도록 오프셋 칸은 머리글 폭 이상
+        let col = digits.max(format!("Offset({})", meta.base.suffix()).len());
         let pos = runs.first().map(|r| r.0).unwrap_or(meta.end);
         let mut e = Self {
             fmt,
@@ -190,7 +190,8 @@ impl Exporter {
             records: 0,
             upper: None,
             started: false,
-            off_digits: digits,
+            off_digits: col,
+            num_digits: digits,
         };
         if e.fmt.is_formatted() {
             // 편집기 화면은 행 경계부터
@@ -203,10 +204,6 @@ impl Exporter {
     pub fn progress(&self) -> f32 {
         let total = (self.meta.end - self.meta.start).max(1);
         (self.pos.saturating_sub(self.meta.start).min(total)) as f32 / total as f32
-    }
-
-    fn off(&self, v: u64) -> String {
-        self.meta.base.format(v, 0)
     }
 
     fn hex2(&self, b: u8) -> String {
@@ -383,8 +380,15 @@ impl Exporter {
                 out.extend_from_slice(s.as_bytes());
             }
             Format::Text => {
-                // 제어 문자(줄바꿈 등)는 그대로, 표시할 수 없는 문자는 '.'
-                let s: String = data.iter().map(|&b| if b < 0x20 || b == 0x7F { b as char } else { self.table.display(b) }).collect();
+                // Control characters (line breaks, tabs) as they are in the selected encoding
+                // (EBCDIC has them at other byte values), characters that cannot be shown as '.'
+                let s: String = data
+                    .iter()
+                    .map(|&b| match self.table.raw[b as usize] {
+                        Some(c) if c.is_control() => c,
+                        _ => self.table.display(b),
+                    })
+                    .collect();
                 out.extend_from_slice(s.as_bytes());
             }
             _ => {}
@@ -510,7 +514,8 @@ impl Exporter {
         let mut s = String::new();
         let mut row = from;
         while row < to {
-            let mut off_s = self.meta.base.format(row, self.off_digits);
+            // 숫자는 원래 자릿수로, 나머지 칸은 공백으로 채워 머리글과 맞춘다
+            let mut off_s = format!("{:<w$}", self.meta.base.format(row, self.num_digits), w = self.off_digits);
             let mut hex_parts: Vec<(String, bool)> = Vec::new(); // (텍스트, 교대 색)
             let mut txt = String::new();
             for i in 0..bpr {
@@ -685,30 +690,50 @@ fn hex_bytes(s: &str, line: usize) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-/// (주소, 데이터) 기록들을 주소순으로 합친다. 겹치면 나중 기록이 이긴다.
-fn merge_records(mut recs: Vec<(u64, Vec<u8>)>) -> Vec<(u64, Vec<u8>)> {
-    // 파일 순서를 기억해 겹칠 때 나중 것이 이기도록 안정 정렬
-    recs.sort_by_key(|r| r.0);
-    let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+/// (주소, 데이터) 기록들을 주소순으로 합친다. 겹치면 파일에서 나중에 나온 기록이 이긴다.
+/// 기록을 파일 순서대로 겹치지 않는 구간들(시작 주소 → 데이터)에 덮어쓴다. 보통처럼 주소가
+/// 이어지는 기록은 앞 구간 끝에 덧붙이기만 하므로(Vec를 옮길 뿐 복사하지 않음) 빠르다.
+fn merge_records(recs: Vec<(u64, Vec<u8>)>) -> Vec<(u64, Vec<u8>)> {
+    use std::collections::BTreeMap;
+    use std::ops::Bound::{Excluded, Included};
+    let mut map: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     for (addr, data) in recs {
         if data.is_empty() {
             continue;
         }
-        if let Some((a, d)) = out.last_mut() {
-            let end = *a + d.len() as u64;
-            if addr <= end {
-                let off = (addr - *a) as usize;
-                let overlap = (d.len() - off).min(data.len());
-                d[off..off + overlap].copy_from_slice(&data[..overlap]);
-                d.extend_from_slice(&data[overlap..]);
-                continue;
+        let end = addr + data.len() as u64;
+        // 새 기록과 겹치거나 맞닿는 구간들
+        let mut keys: Vec<u64> = Vec::new();
+        if let Some((&k, v)) = map.range(..=addr).next_back() {
+            if k + v.len() as u64 >= addr {
+                keys.push(k);
             }
         }
-        out.push((addr, data));
+        keys.extend(map.range((Excluded(addr), Included(end))).map(|(&k, _)| k));
+        let Some(&first) = keys.first() else {
+            map.insert(addr, data);
+            continue;
+        };
+        let start = first.min(addr);
+        let mut base = if first <= addr { map.remove(&first).unwrap() } else { Vec::new() };
+        for k in keys.into_iter().skip(usize::from(first <= addr)) {
+            // 구간끼리는 겹치지 않고, 그 사이 빈틈은 새 기록이 덮는다
+            let seg = map.remove(&k).unwrap();
+            let at = (k - start) as usize;
+            if base.len() < at + seg.len() {
+                base.resize(at + seg.len(), 0);
+            }
+            base[at..at + seg.len()].copy_from_slice(&seg);
+        }
+        let at = (addr - start) as usize;
+        if base.len() < at + data.len() {
+            base.resize(at + data.len(), 0);
+        }
+        base[at..at + data.len()].copy_from_slice(&data);
+        map.insert(start, base);
     }
-    out
+    map.into_iter().collect()
 }
-
 pub fn import(fmt: ImportFormat, text: &str) -> Result<Vec<(u64, Vec<u8>)>, String> {
     let recs = match fmt {
         ImportFormat::SRecord => parse_srec(text)?,
@@ -730,7 +755,8 @@ fn parse_srec(text: &str) -> Result<Vec<(u64, Vec<u8>)>, String> {
             continue;
         }
         let b = l.as_bytes();
-        if b[0] != b'S' && b[0] != b's' || l.len() < 4 {
+        // 아래에서 바이트 위치로 자르므로 ASCII가 아니면 여기서 거른다 (아니면 글자 중간을 잘라 멈춘다)
+        if !l.is_ascii() || b[0] != b'S' && b[0] != b's' || l.len() < 4 {
             return Err(tf!("{ln}번째 줄: S-Record 형식이 아닙니다.", "Line {ln}: not an S-Record."));
         }
         let ty = b[1];
@@ -816,7 +842,7 @@ fn parse_tek(text: &str) -> Result<Vec<(u64, Vec<u8>)>, String> {
             continue;
         }
         let b = l.as_bytes();
-        if b[0] != b'%' || b.len() < 7 {
+        if !l.is_ascii() || b[0] != b'%' || b.len() < 7 {
             return Err(tf!("{ln}번째 줄: 확장 Tektronix 형식이 아닙니다.", "Line {ln}: not an extended Tektronix record."));
         }
         let len = usize::from_str_radix(&l[1..3], 16).map_err(|_| tf!("{ln}번째 줄: 길이가 올바르지 않습니다.", "Line {ln}: invalid length."))?;
@@ -914,8 +940,55 @@ mod tests {
         let t = run(Format::Editor, &mut buf, Opts::default());
         let lines: Vec<&str> = t.lines().collect();
         assert_eq!(lines[0], "Offset(h) 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F  Decoded text");
-        assert_eq!(lines[1], "00000000 41 42 43 44 45 46 47 48 49 4A 4B 4C 4D 4E 4F 50  ABCDEFGHIJKLMNOP");
-        assert_eq!(lines[2], "00000010 51 52                                            QR");
+        assert_eq!(lines[1], "00000000  41 42 43 44 45 46 47 48 49 4A 4B 4C 4D 4E 4F 50  ABCDEFGHIJKLMNOP");
+        assert_eq!(lines[2], "00000010  51 52                                            QR");
+        // 머리글의 첫 바이트 열과 데이터의 첫 바이트가 같은 칸에서 시작한다
+        assert_eq!(lines[0].find("00 01"), lines[1].find("41 42"));
+    }
+
+    /// Text export in every encoding: one character per byte, line breaks kept where the
+    /// encoding has them, and the printable characters match the text column.
+    #[test]
+    fn text_export_every_encoding() {
+        let all: Vec<u8> = (0..=255).collect();
+        for enc in Encoding::ALL {
+            let mut buf = PieceTable::from_segments(&[(0, all.clone())]);
+            let m = meta(0, 256);
+            let table = CharTable::new(enc);
+            let mut e = Exporter::new(Format::Text, m, Opts::default(), table.clone(), &buf).unwrap();
+            let s = String::from_utf8(e.run_all(&mut buf).unwrap()).unwrap();
+            let chars: Vec<char> = s.chars().collect();
+            assert_eq!(chars.len(), 256, "{enc:?}");
+            for b in 0..=255u8 {
+                let c = chars[b as usize];
+                match table.raw[b as usize] {
+                    Some(r) if r.is_control() => assert_eq!(c, r, "{enc:?} {b:02X}"),
+                    _ => assert_eq!(c, table.display(b), "{enc:?} {b:02X}"),
+                }
+            }
+            let nl = if enc == Encoding::Ebcdic { 0x25 } else { 0x0A };
+            assert_eq!(chars[nl], '\n', "{enc:?}");
+        }
+    }
+
+    #[test]
+    fn overlapping_records_later_wins() {
+        // 파일 순서: 짧은 기록(0x12)이 먼저, 긴 기록(0x10)이 나중 → 나중 것이 이긴다
+        let m = merge_records(vec![(0x12, vec![0xAA, 0xAA]), (0x10, vec![1, 2, 3, 4, 5, 6])]);
+        assert_eq!(m, vec![(0x10, vec![1, 2, 3, 4, 5, 6])]);
+        // 반대 순서면 짧은 기록이 덮는다
+        let m = merge_records(vec![(0x10, vec![1, 2, 3, 4, 5, 6]), (0x12, vec![0xAA, 0xAA])]);
+        assert_eq!(m, vec![(0x10, vec![1, 2, 0xAA, 0xAA, 5, 6])]);
+        // 여러 구간을 한 기록이 잇고, 맞닿은 기록은 합치고, 떨어진 것은 따로
+        let m = merge_records(vec![(0, vec![1, 1]), (4, vec![2, 2]), (8, vec![3]), (1, vec![9, 9, 9, 9, 9]), (9, vec![4]), (20, vec![5])]);
+        assert_eq!(m, vec![(0, vec![1, 9, 9, 9, 9, 9]), (8, vec![3, 4]), (20, vec![5])]);
+    }
+
+    #[test]
+    fn import_rejects_non_ascii_without_panicking() {
+        assert!(import(ImportFormat::SRecord, "S가나다라\n").is_err());
+        assert!(import(ImportFormat::TekExtended, "%가나다라마\n").is_err());
+        assert!(import(ImportFormat::IntelHex, ":가나\n").is_err());
     }
 
     #[test]

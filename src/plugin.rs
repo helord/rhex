@@ -45,12 +45,8 @@ impl Drop for Lib {
 pub struct Converter {
     lib: std::rc::Rc<Lib>,
     this: *mut c_void,
-    /// Internal type name
-    pub type_name: String,
     /// Name shown in the inspector
     pub friendly_name: String,
-    /// Fixed width (true) or variable
-    pub fixed: bool,
     pub max_size: usize,
     pub big_endian_ok: bool,
     pub can_edit: bool,
@@ -185,8 +181,6 @@ pub fn load_dll(path: &Path) -> Result<Vec<Converter>, String> {
             lib: lib.clone(),
             this,
             friendly_name: if friendly.is_empty() { type_name.clone() } else { friendly },
-            type_name,
-            fixed: width == 1,
             max_size: max.clamp(1, 4096) as usize,
             big_endian_ok: orders & 2 != 0,
             can_edit: s2b_ok != 0,
@@ -230,7 +224,7 @@ mod tests {
         let v = load_dll(Path::new(&p)).unwrap();
         assert_eq!(v.len(), 1);
         let c = &v[0];
-        assert!(c.fixed && c.can_edit && c.big_endian_ok && c.max_size == 2);
+        assert!(c.can_edit && c.big_endian_ok && c.max_size == 2);
         assert_eq!(c.decode(&[0x34, 0x12], false, false).unwrap(), "4660");
         assert_eq!(c.decode(&[0x12, 0x34], true, true).unwrap(), "1234");
         assert_eq!(c.encode("4660", false, false).unwrap(), vec![0x34, 0x12]);

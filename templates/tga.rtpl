@@ -1,0 +1,32 @@
+// TGA (Truevision TARGA) image header — example rhex template
+// TGA has no signature, so this template is chosen by the file extension.
+
+extensions tga, icb, vda, vst;
+
+enum ImageType : u8 {
+    NoImage = 0,
+    ColorMapped = 1,
+    TrueColor = 2,
+    Grayscale = 3,
+    RleColorMapped = 9,
+    RleTrueColor = 10,
+    RleGrayscale = 11
+}
+
+struct Tga {
+    u8        id_length;
+    u8        color_map_type;
+    ImageType image_type;
+    u16       color_map_first;
+    u16       color_map_length;
+    u8        color_map_entry_bits;
+    u16       x_origin;
+    u16       y_origin;
+    u16       width;
+    u16       height;
+    u8        bits_per_pixel;
+    u8        descriptor;      // bits 0-3: alpha bits, bit 5: top-down
+    char      image_id[id_length];
+    u8        color_map[color_map_length * ((color_map_entry_bits + 7) / 8)];
+    u8        pixels[size - offset];
+}

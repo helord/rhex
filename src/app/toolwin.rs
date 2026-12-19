@@ -3,13 +3,14 @@
 //! editor goes back to it.
 
 use super::App;
-use egui::{Key, KeyboardShortcut, Modifiers, Rect, Stroke, StrokeKind, Ui};
+use egui::{Key, KeyboardShortcut, Modifiers, Rect, Stroke, Ui};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolWin {
     Inspector,
     Results,
     Sections,
+    Structure,
 }
 
 impl ToolWin {
@@ -18,6 +19,7 @@ impl ToolWin {
             ToolWin::Inspector => t!("데이터 변환기", "Data inspector"),
             ToolWin::Results => t!("결과", "Results"),
             ToolWin::Sections => t!("메모리 섹션", "Memory sections"),
+            ToolWin::Structure => t!("구조", "Structure"),
         }
     }
 
@@ -26,6 +28,7 @@ impl ToolWin {
             ToolWin::Inspector => "inspector",
             ToolWin::Results => "results",
             ToolWin::Sections => "sections",
+            ToolWin::Structure => "structure",
         }
     }
 }
@@ -47,6 +50,7 @@ impl App {
             ToolWin::Inspector => &mut self.cfg.dock_inspector,
             ToolWin::Results => &mut self.cfg.dock_results,
             ToolWin::Sections => &mut self.cfg.dock_sections,
+            ToolWin::Structure => &mut self.cfg.dock_structure,
         }
     }
 
@@ -55,18 +59,26 @@ impl App {
             ToolWin::Inspector => self.tools.show_inspector = false,
             ToolWin::Results => self.tools.show_results = false,
             ToolWin::Sections => self.tools.dev.show_sections = false,
+            ToolWin::Structure => self.tools.structure.show = false,
         }
     }
 
     /// Title row of a tool window: name, position menu and close button.
     fn tool_header(&mut self, ui: &mut Ui, t: ToolWin) {
+        // 작고 흐린 제목 + 오른쪽에 아이콘 단추 두 개(위치 메뉴, 닫기), 아래에 가는 선
+        let active = self.tools.active_tool == Some(t);
+        let tk = *crate::theme::tokens(ui.visuals().dark_mode);
         ui.horizontal(|ui| {
-            ui.strong(t.title());
+            ui.set_min_height(24.0);
+            ui.label(egui::RichText::new(t.title()).size(12.5).color(if active { tk.accent } else { tk.text_weak }));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("×").on_hover_text(t!("닫기", "Close")).clicked() {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if ui.add(crate::theme::icon_button(crate::theme::ICON_CLOSE, 9.0)).on_hover_text(t!("닫기", "Close")).clicked() {
                     self.close_tool(t);
                 }
-                ui.menu_button("⇔", |ui| {
+                let r = ui.add(crate::theme::icon_button(crate::theme::ICON_MORE, 12.0)).on_hover_text(t!("창 위치", "Window position"));
+                egui::Popup::menu(&r).style(crate::theme::menu_style).show(|ui| {
+                    ui.label(egui::RichText::new(t!("창 위치", "Window position")).size(11.5).color(tk.text_weak));
                     for d in DOCKS {
                         let cur = self.dock_of(t).clone();
                         if ui.radio(cur == d, dock_label(d)).clicked() {
@@ -75,11 +87,12 @@ impl App {
                             ui.close();
                         }
                     }
-                })
-                .response
-                .on_hover_text(t!("창 위치", "Window position"));
+                });
             });
         });
+        let y = ui.min_rect().bottom() + 2.0;
+        ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, tk.border));
+        ui.add_space(5.0);
     }
 
     fn tool_contents(&mut self, ui: &mut Ui, t: ToolWin) {
@@ -88,6 +101,7 @@ impl App {
             ToolWin::Inspector => self.inspector_panel(ui),
             ToolWin::Results => self.results_panel(ui),
             ToolWin::Sections => self.sections_panel(ui),
+            ToolWin::Structure => self.structure_panel(ui),
         }
     }
 
@@ -95,11 +109,12 @@ impl App {
     pub(super) fn show_tool(&mut self, ui: &mut Ui, t: ToolWin) -> Option<Rect> {
         let side = self.dock_of(t).clone();
         // 위치마다 다른 id: 크기 기억이 섞이지 않게
-        let pid = egui::Id::new((t.id(), side.as_str()));
+        let pid = egui::Id::unique((t.id(), side.as_str()));
         let (def_w, def_h) = match t {
             ToolWin::Inspector => (380.0, 260.0),
             ToolWin::Results => (420.0, 180.0),
             ToolWin::Sections => (470.0, 220.0),
+            ToolWin::Structure => (420.0, 260.0),
         };
         match side.as_str() {
             "left" => Some(egui::Panel::left(pid).resizable(true).default_size(def_w).min_size(200.0).show(ui, |ui| self.tool_contents(ui, t)).response.rect),
@@ -133,6 +148,9 @@ impl App {
         }
         if self.tools.dev.show_sections && self.has_sections() {
             v.push(ToolWin::Sections);
+        }
+        if self.tools.structure.show && !self.docs.is_empty() {
+            v.push(ToolWin::Structure);
         }
         v
     }
@@ -209,6 +227,7 @@ impl App {
                     self.docs[doc].select(off, off + l as u64);
                 }
             }
+            ToolWin::Structure => {}
             ToolWin::Sections => {
                 if !up && !down {
                     return;
@@ -240,10 +259,10 @@ impl App {
     }
 }
 
-/// Accent frame around the active tool window.
+/// Thin accent line along the top of the active tool window (its title also turns accent).
 pub fn mark_active(ui: &Ui, rect: Rect, active: bool) {
     if active {
-        let c = ui.visuals().selection.stroke.color;
-        ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tool_active"))).rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(2.0, c), StrokeKind::Inside);
+        let c = crate::theme::tokens(ui.visuals().dark_mode).accent;
+        ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("tool_active"))).hline(rect.x_range(), rect.top() + 1.0, Stroke::new(2.0, c));
     }
 }

@@ -44,10 +44,6 @@ pub fn set(l: Lang) {
     LANG.store(l as u8, Ordering::Relaxed);
 }
 
-pub fn get() -> Lang {
-    if LANG.load(Ordering::Relaxed) == Lang::Ko as u8 { Lang::Ko } else { Lang::En }
-}
-
 #[inline]
 pub fn is_ko() -> bool {
     LANG.load(Ordering::Relaxed) == Lang::Ko as u8

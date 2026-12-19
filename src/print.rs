@@ -24,6 +24,8 @@ pub struct Printer {
     pub selection_only: bool,
     /// 1부터, 포함. None이면 전체.
     pub pages: Option<(u32, u32)>,
+    /// File to print into instead of asking (debug test runs only)
+    output: Option<Vec<u16>>,
 }
 
 impl Drop for Printer {
@@ -63,7 +65,19 @@ pub fn choose(has_selection: bool) -> Result<Option<Printer>, String> {
         hdc: pd.hDC,
         selection_only: pd.Flags & PD_SELECTION != 0,
         pages: (pd.Flags & PD_PAGENUMS != 0).then_some((pd.nFromPage as u32, pd.nToPage as u32)),
+        output: None,
     }))
+}
+
+/// Debug test runs: "Microsoft Print to PDF" writing straight into path, without the dialogs.
+#[cfg(debug_assertions)]
+pub fn pdf(path: &std::path::Path, selection_only: bool, pages: Option<(u32, u32)>) -> Result<Printer, String> {
+    let (spool, dev) = (wide("WINSPOOL"), wide("Microsoft Print to PDF"));
+    let hdc = unsafe { CreateDCW(spool.as_ptr(), dev.as_ptr(), std::ptr::null(), std::ptr::null()) };
+    if hdc.is_null() {
+        return Err("no Microsoft Print to PDF".into());
+    }
+    Ok(Printer { hdc, selection_only, pages, output: Some(wide(&path.display().to_string())) })
 }
 
 /// 인쇄할 내용: 제목, 열 머리글, 데이터 줄들, 오프셋 열 너비(파란색으로 찍을 글자 수).
@@ -116,9 +130,31 @@ impl Printer {
             let total_pages = c.lines.len().div_ceil(rows_per_page).max(1) as u32;
             let (p_from, p_to) = self.pages.unwrap_or((1, total_pages));
             let (p_from, p_to) = (p_from.max(1), p_to.min(total_pages));
+            if p_from > p_to {
+                SelectObject(hdc, old);
+                DeleteObject(font as HGDIOBJ);
+                let s = if total_pages == 1 { "" } else { "s" };
+                return Err(tf!("고른 페이지 범위에 인쇄할 페이지가 없습니다. 이 인쇄물은 {total_pages}쪽입니다.", "The chosen page range has nothing to print. This printout has {total_pages} page{s}."));
+            }
+            // A long path is shortened from the front so it never runs into the page number
+            let measure = |s: &str| {
+                let w: Vec<u16> = s.encode_utf16().collect();
+                let mut e = SIZE { cx: 0, cy: 0 };
+                GetTextExtentPoint32W(hdc, w.as_ptr(), w.len() as i32, &mut e);
+                e.cx
+            };
+            let room = avail_w - measure(&format!("{total_pages} / {total_pages}")) - 2 * char_w;
+            let mut title = c.title.to_string();
+            if measure(&title) > room {
+                let mut rest: Vec<char> = c.title.chars().collect();
+                while rest.len() > 1 && measure(&format!("…{}", rest.iter().collect::<String>())) > room {
+                    rest.remove(0);
+                }
+                title = format!("…{}", rest.iter().collect::<String>());
+            }
 
             let doc_name = wide(c.title);
-            let di = DOCINFOW { cbSize: std::mem::size_of::<DOCINFOW>() as i32, lpszDocName: doc_name.as_ptr(), ..Default::default() };
+            let di = DOCINFOW { cbSize: std::mem::size_of::<DOCINFOW>() as i32, lpszDocName: doc_name.as_ptr(), lpszOutput: self.output.as_ref().map_or(std::ptr::null(), |o| o.as_ptr()), ..Default::default() };
             if StartDocW(hdc, &di) <= 0 {
                 SelectObject(hdc, old);
                 DeleteObject(font as HGDIOBJ);
@@ -142,7 +178,7 @@ impl Printer {
                 // StartPage가 장치 문맥을 초기화할 수 있으므로 글꼴을 다시 고른다
                 SelectObject(hdc, font as HGDIOBJ);
                 let mut y = my;
-                text(mx, y, c.title, black);
+                text(mx, y, &title, black);
                 let pg = format!("{page} / {total_pages}");
                 text(mx + avail_w - char_w * pg.chars().count() as i32, y, &pg, black);
                 y += line_h;

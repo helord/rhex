@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::document::{parse_hex, Column, Document};
 use crate::encoding::{CharTable, Encoding};
 use crate::hexview::{self, DisplayMode, MenuCmd, OffsetBase, ViewAction};
-use egui::{Button, Key, KeyboardShortcut, Modifiers, Ui};
+use egui::{Key, KeyboardShortcut, Modifiers, Ui};
 use std::path::PathBuf;
 
 mod devices;
@@ -16,8 +16,22 @@ use layout::WinLayout;
 mod fill;
 use fill::FillDlg;
 mod fileio;
+mod statusbar;
+mod structure;
 mod tools;
+#[cfg(debug_assertions)]
+mod shots;
 use tools::Tools;
+
+/// Installs rhex's themes (see `crate::theme`) and picks one from the setting.
+pub(crate) fn apply_theme(ctx: &egui::Context, dark: bool) {
+    crate::theme::apply(ctx, dark);
+}
+
+/// Green for "OK / match" that stays readable in both themes.
+pub(crate) fn ok_color(v: &egui::Visuals) -> egui::Color32 {
+    crate::theme::tokens(v.dark_mode).ok
+}
 
 fn parse_num(s: &str, base: OffsetBase) -> Option<u64> {
     let s = s.trim().replace(['_', ' '], "");
@@ -91,6 +105,11 @@ pub struct App {
     fill: FillDlg,
     pending: Option<Pending>,
     allow_exit: bool,
+    #[cfg(debug_assertions)]
+    shot: Option<shots::Shot>,
+    /// A document whose file another program changed or removed: (uid, what happened, it had edits, it shrank)
+    disk_prompt: Option<(u64, crate::document::DiskChange, bool, bool)>,
+    last_disk_check: std::time::Instant,
     about: bool,
     message: Option<String>,
     /// Filtered-text notice to show: Some(true) = clipboard copy, Some(false) = selection used as text
@@ -105,6 +124,8 @@ pub struct App {
     cascade_size: egui::Vec2,
     /// Files handed over by later launches (single instance)
     open_rx: Option<std::sync::mpsc::Receiver<crate::instance::OpenRequest>>,
+    /// Main window handle, to remember its position (0 when unknown)
+    hwnd: isize,
 }
 
 impl App {
@@ -112,7 +133,9 @@ impl App {
         let cfg = Config::load();
         cfg.apply_lang();
         crate::setup_fonts(&cc.egui_ctx, &cfg.font_name);
-       cc.egui_ctx.set_visuals(if cfg.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+       apply_theme(&cc.egui_ctx, cfg.dark);
+        // Ctrl+= / Ctrl+- 는 화면 전체가 아니라 헥스 글꼴 크기를 바꾼다 (shortcuts)
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let layout = if cfg.first_maximized { WinLayout::Maximized } else { WinLayout::Cascade };
         let mut app = Self {
             layout,
@@ -134,13 +157,19 @@ impl App {
             fill: FillDlg::default(),
             pending: None,
             allow_exit: false,
+            #[cfg(debug_assertions)]
+            shot: shots::Shot::from_env(),
+            disk_prompt: None,
+            last_disk_check: std::time::Instant::now(),
             about: false,
             message: None,
             status: String::new(),
             tools: Tools::default(),
             quit_now: false,
             open_rx: None,
+            hwnd: crate::winplace::hwnd_of(cc),
         };
+        crate::winplace::restore(app.hwnd, app.cfg.window, app.cfg.window.is_some() && app.cfg.window_max);
         if !app.cfg.multi_instance {
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = cc.egui_ctx.clone();
@@ -174,18 +203,28 @@ impl App {
     }
 
     fn device_menu_items(&mut self, ui: &mut Ui) {
-        if ui.add(Button::new(t!("디스크 열기...", "Open disk...")).shortcut_text("Ctrl+Shift+D")).clicked() {
+        if ui.add(crate::theme::mi(t!("디스크 열기...", "Open disk...")).shortcut_text("Ctrl+Shift+D")).clicked() {
             ui.close();
             self.open_disk_dialog();
         }
-        if ui.button(t!("디스크 이미지 열기...", "Open disk image...")).clicked() {
+        if ui.add(crate::theme::mi(t!("디스크 이미지 열기...", "Open disk image..."))).clicked() {
             ui.close();
             self.open_image_dialog();
         }
-        if ui.add(Button::new(t!("메인 메모리 열기...", "Open main memory...")).shortcut_text("Ctrl+Shift+M")).clicked() {
+        if ui.add(crate::theme::mi(t!("메인 메모리 열기...", "Open main memory...")).shortcut_text("Ctrl+Shift+M")).clicked() {
             ui.close();
             self.open_ram_dialog();
         }
+    }
+
+    /// 헥스 화면 글꼴 크기 (8~40). 상태 표시줄에 알린다.
+    fn set_font_size(&mut self, size: f32) {
+        let size = size.round().clamp(8.0, 40.0);
+        if size != self.cfg.view.font_size {
+            self.cfg.view.font_size = size;
+            self.cfg.save();
+        }
+        self.status = tf!("글꼴 크기 {}", "Font size {}", size);
     }
 
     fn doc(&mut self) -> Option<&mut Document> {
@@ -231,7 +270,7 @@ impl App {
                     true
                 }
                 Err(e) => {
-                    self.message = Some(tf!("저장하지 못했습니다.\n{}\n\n{e}", "Could not save.\n{}\n\n{e}", d.title));
+                    self.message = Some(save_error(&d.title, &e));
                     false
                 }
             };
@@ -254,18 +293,127 @@ impl App {
         }
     }
 
+    /// Looks for files that another program changed or removed (all documents, or just `only`).
+    /// The view must show what a save would write, so a changed file is read again right away:
+    /// without edits the document simply reloads; with edits they stay on top of the new data and
+    /// the user is asked. Returns true when something was found.
+    fn check_disk(&mut self, only: Option<usize>) -> bool {
+        use crate::document::DiskChange;
+        if self.disk_prompt.is_some() {
+            return false;
+        }
+        for i in 0..self.docs.len() {
+            if only.is_some_and(|o| o != i) {
+                continue;
+            }
+            let d = &mut self.docs[i];
+            let Some(change) = d.disk_change() else { continue };
+            match change {
+                DiskChange::Changed => {
+                    let old_len = d.buf.source.len();
+                    d.buf.source.invalidate();
+                    let shrank = d.buf.source.len() < old_len;
+                    if d.is_modified() {
+                        d.buf.forget_history();
+                        d.remember_disk();
+                        self.disk_prompt = Some((d.uid, change, true, shrank));
+                    } else {
+                        d.reload();
+                        self.status = tf!("다른 프로그램이 바꾼 파일을 다시 읽었습니다: {}", "Reloaded a file another program changed: {}", d.title);
+                    }
+                }
+                DiskChange::Gone => {
+                    d.disk_stamp = None;
+                    self.disk_prompt = Some((d.uid, change, d.is_modified(), false));
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn disk_prompt_ui(&mut self, ctx: &egui::Context) {
+        use crate::document::DiskChange;
+        let Some((uid, change, edited, shrank)) = self.disk_prompt else { return };
+        let Some(idx) = self.docs.iter().position(|d| d.uid == uid) else {
+            self.disk_prompt = None;
+            return;
+        };
+        let title = self.docs[idx].title.clone();
+        let mut choice = None;
+        crate::theme::modal(ctx, "disk_change").show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            match change {
+                DiskChange::Changed => {
+                    crate::theme::modal_title(ui, t!("다른 프로그램이 파일을 바꿨습니다", "Another program changed the file"));
+                    ui.label(tf!(
+                        "\"{title}\"이(가) 바깥에서 바뀌었습니다. 화면은 이제 새 내용 위에 저장하지 않은 변경을 보여 줍니다. 되돌리기 기록은 옛 내용을 가리키므로 지웠습니다.",
+                        "\"{title}\" was changed outside rhex. The view now shows your unsaved changes on top of the new content. The undo history referred to the old content, so it was cleared."
+                    ));
+                    if shrank {
+                        crate::theme::callout(ui, true, |ui| {
+                            ui.label(t!("파일이 작아졌습니다. 새 파일 끝을 넘는 원래 부분은 읽을 수 없어 ??로 보이고, 이대로 저장하면 그 자리는 0으로 채워집니다.", "The file got smaller. Original parts past its new end cannot be read and show as ??; saving as is fills them with zeros."));
+                        });
+                    }
+                    crate::theme::footer(ui, |ui| {
+                        if ui.add(crate::theme::primary(ui, t!("다시 읽기 (변경 버림)", "Reload (discard changes)"))).clicked() {
+                            choice = Some(0);
+                        }
+                        if ui.add(crate::theme::secondary(t!("변경 유지", "Keep changes"))).clicked() {
+                            choice = Some(1);
+                        }
+                    });
+                }
+                DiskChange::Gone => {
+                    crate::theme::modal_title(ui, t!("파일이 사라졌습니다", "The file is gone"));
+                    ui.label(tf!(
+                        "\"{title}\"이(가) 지워졌거나 옮겨졌습니다. 아직 읽어 두지 않은 부분은 더 읽을 수 없습니다. 내용을 남기려면 다른 이름으로 저장하세요.",
+                        "\"{title}\" was deleted or moved. Parts not read yet can no longer be read. To keep the content, save it under another name."
+                    ));
+                    if edited {
+                        crate::theme::note(ui, t!("저장하지 않은 변경이 있습니다.", "There are unsaved changes."));
+                    }
+                    crate::theme::footer(ui, |ui| {
+                        if ui.add(crate::theme::primary(ui, t!("열어 두기", "Keep open"))).clicked() {
+                            choice = Some(1);
+                        }
+                        if ui.add(crate::theme::secondary(t!("문서 닫기", "Close document"))).clicked() {
+                            choice = Some(2);
+                        }
+                    });
+                }
+            }
+        });
+        match choice {
+            Some(0) => {
+                self.docs[idx].reload();
+                self.disk_prompt = None;
+            }
+            Some(1) => self.disk_prompt = None,
+            Some(2) => {
+                self.disk_prompt = None;
+                self.close_now(idx);
+            }
+            _ => {}
+        }
+    }
+
     fn save_as_path(&mut self, idx: usize, p: PathBuf) -> bool {
+        // Saving over a file another program just changed: show the change first, save after
+        if self.docs[idx].path.as_ref() == Some(&p) && self.docs[idx].device.is_none() && self.check_disk(Some(idx)) {
+            return false;
+        }
         let backup = self.cfg.make_backup;
         let d = &mut self.docs[idx];
         if d.device.is_some() {
             // 디스크·메모리 문서: 내용을 이미지 파일로 저장 (문서는 그대로)
-            return match d.write_all_to(&p) {
+            return match d.write_all_to_new(&p) {
                 Ok(()) => {
                     self.status = tf!("이미지로 저장함: {}", "Saved as image: {}", p.display());
                     true
                 }
                 Err(e) => {
-                    self.message = Some(tf!("저장하지 못했습니다.\n{}\n\n{e}", "Could not save.\n{}\n\n{e}", p.display()));
+                    self.message = Some(save_error(&p.display().to_string(), &e));
                     false
                 }
             };
@@ -278,7 +426,7 @@ impl App {
                 true
             }
             Err(e) => {
-                self.message = Some(tf!("저장하지 못했습니다.\n{}\n\n{e}", "Could not save.\n{}\n\n{e}", p.display()));
+                self.message = Some(save_error(&p.display().to_string(), &e));
                 false
             }
         }
@@ -288,9 +436,12 @@ impl App {
         let Some(d) = self.docs.get_mut(self.active) else { return };
         let Some((s, e)) = d.selection() else { return };
         if let Some(p) = rfd::FileDialog::new().set_title(t!("선택한 부분만 저장", "Save selection")).save_file() {
-            let r = std::fs::File::create(&p).and_then(|mut f| d.write_range_to(&mut f, s, e));
+            let r = crate::outfile::OutFile::create(&p).and_then(|mut f| {
+                d.write_range_to(&mut f, s, e)?;
+                f.commit()
+            });
             if let Err(e) = r {
-                self.message = Some(tf!("저장하지 못했습니다.\n{e}", "Could not save.\n{e}"));
+                self.message = Some(save_error("", &e));
             }
         }
     }
@@ -480,11 +631,6 @@ impl App {
         }
     }
 
-    fn set_encoding(&mut self, e: Encoding) {
-        self.cfg.view.encoding = e;
-        self.cfg.save();
-    }
-
     // ── 단축키 ─────────────────────────────────────
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -557,6 +703,13 @@ impl App {
         if sc(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) && !self.docs.is_empty() {
             self.active = (self.active + self.docs.len() - 1) % self.docs.len();
         }
+        // 확대·축소: Ctrl+= / Ctrl+- (Ctrl+휠은 헥스 화면에서)
+        if sc(ctrl, Key::Equals) || sc(ctrl, Key::Plus) {
+            self.set_font_size(self.cfg.view.font_size + 1.0);
+        }
+        if sc(ctrl, Key::Minus) {
+            self.set_font_size(self.cfg.view.font_size - 1.0);
+        }
         // 북마크: Ctrl+Shift+숫자 = 설정, Ctrl+숫자 = 이동
         const NUMS: [Key; 10] = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
         for (n, k) in NUMS.iter().enumerate() {
@@ -585,33 +738,36 @@ impl App {
         };
         let ctx = ui.ctx().clone();
 
-        egui::MenuBar::new().ui(ui, |ui| {
+        egui::MenuBar::new().config(egui::containers::menu::MenuConfig::new().style(crate::theme::menu_style)).ui(ui, |ui| {
             ui.menu_button(t!("파일", "File"), |ui| {
-                if ui.add(Button::new(t!("새로 만들기", "New")).shortcut_text("Ctrl+N")).clicked() {
+                ui.set_min_width(crate::theme::MENU_MIN_W);
+                if ui.add(crate::theme::mi(t!("새로 만들기", "New")).shortcut_text("Ctrl+N")).clicked() {
                     self.new_doc();
                     ui.close();
                 }
-                if ui.add(Button::new(t!("열기...", "Open...")).shortcut_text("Ctrl+O")).clicked() {
+                if ui.add(crate::theme::mi(t!("열기...", "Open...")).shortcut_text("Ctrl+O")).clicked() {
                     ui.close();
                     self.open_dialog();
                 }
-                ui.menu_button(t!("최근에 사용한 파일", "Recent files"), |ui| {
+                ui.menu_button(crate::theme::sub(t!("최근에 사용한 파일", "Recent files")), |ui| {
+                    ui.set_min_width(crate::theme::MENU_MIN_W);
                     if self.cfg.recent.is_empty() {
-                        ui.add_enabled(false, Button::new(t!("(없음)", "(none)")));
+                        ui.add_enabled(false, crate::theme::mi(t!("(없음)", "(none)")));
                     }
                     for p in self.cfg.recent.clone() {
-                        if ui.button(p.display().to_string()).clicked() {
+                        if ui.add(crate::theme::mi(p.display().to_string())).clicked() {
                             ui.close();
                             self.open_path(p);
                         }
                     }
                 });
-                ui.menu_button(t!("최근에 사용한 디스크 이미지", "Recent disk images"), |ui| {
+                ui.menu_button(crate::theme::sub(t!("최근에 사용한 디스크 이미지", "Recent disk images")), |ui| {
+                    ui.set_min_width(crate::theme::MENU_MIN_W);
                     if self.cfg.recent_images.is_empty() {
-                        ui.add_enabled(false, Button::new(t!("(없음)", "(none)")));
+                        ui.add_enabled(false, crate::theme::mi(t!("(없음)", "(none)")));
                     }
                     for (p, sz) in self.cfg.recent_images.clone() {
-                        if ui.button(tf!("{}  ({sz} 바이트 섹터)", "{}  ({sz}-byte sectors)", p.display())).clicked() {
+                        if ui.add(crate::theme::mi(tf!("{}  ({sz} 바이트 섹터)", "{}  ({sz}-byte sectors)", p.display()))).clicked() {
                             ui.close();
                             self.open_image_path(p, sz);
                         }
@@ -620,15 +776,15 @@ impl App {
                 ui.separator();
                 self.device_menu_items(ui);
                 ui.separator();
-                if ui.add_enabled(has_doc, Button::new(t!("저장", "Save")).shortcut_text("Ctrl+S")).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("저장", "Save")).shortcut_text("Ctrl+S")).clicked() {
                     ui.close();
                     self.save(self.active);
                 }
-                if ui.add_enabled(has_doc, Button::new(t!("다른 이름으로 저장...", "Save as..."))).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("다른 이름으로 저장...", "Save as..."))).clicked() {
                     ui.close();
                     self.save_as(self.active);
                 }
-                if ui.add_enabled(has_doc, Button::new(t!("모두 저장", "Save all")).shortcut_text("Ctrl+Shift+S")).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("모두 저장", "Save all")).shortcut_text("Ctrl+Shift+S")).clicked() {
                     ui.close();
                     for i in 0..self.docs.len() {
                         if self.docs[i].is_modified() {
@@ -636,44 +792,46 @@ impl App {
                         }
                     }
                 }
-                if ui.add_enabled(has_sel, Button::new(t!("선택한 부분만 저장...", "Save selection..."))).clicked() {
+                if ui.add_enabled(has_sel, crate::theme::mi(t!("선택한 부분만 저장...", "Save selection..."))).clicked() {
                     ui.close();
                     self.save_selection();
                 }
                 ui.separator();
-                ui.menu_button(t!("가져오기", "Import"), |ui| {
+                ui.menu_button(crate::theme::sub(t!("가져오기", "Import")), |ui| {
+                    ui.set_min_width(crate::theme::MENU_MIN_W);
                     use crate::export::ImportFormat;
                     for f in [ImportFormat::IntelHex, ImportFormat::SRecord, ImportFormat::TekExtended] {
-                        if ui.button(f.label()).clicked() {
+                        if ui.add(crate::theme::mi(f.label())).clicked() {
                             ui.close();
                             self.import_file(f);
                         }
                     }
                 });
                 ui.add_enabled_ui(has_doc, |ui| {
-                    ui.menu_button(t!("내보내기", "Export"), |ui| {
+                    ui.menu_button(crate::theme::sub(t!("내보내기", "Export")), |ui| {
+                        ui.set_min_width(crate::theme::MENU_MIN_W);
                         use crate::export::Format;
                         for group in [&Format::SOURCE[..], &Format::FORMATTED[..], &Format::RECORDS[..], &Format::PLAIN[..]] {
                             for &f in group {
-                                if ui.button(f.label()).clicked() {
+                                if ui.add(crate::theme::mi(f.label())).clicked() {
                                     ui.close();
                                     self.export_to_file(f);
                                 }
                             }
                             ui.separator();
                         }
-                        if ui.button(t!("내보내기 설정...", "Export settings...")).clicked() {
+                        if ui.add(crate::theme::mi(t!("내보내기 설정...", "Export settings..."))).clicked() {
                             ui.close();
                             self.tools.io.export_settings = true;
                         }
                     });
                 });
                 ui.separator();
-                if ui.add_enabled(has_doc, Button::new(t!("닫기", "Close")).shortcut_text("Ctrl+F4")).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("닫기", "Close")).shortcut_text("Ctrl+F4")).clicked() {
                     ui.close();
                     self.request_close(self.active);
                 }
-                if ui.add_enabled(has_doc, Button::new(t!("모두 닫기", "Close all"))).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("모두 닫기", "Close all"))).clicked() {
                     ui.close();
                     for i in (0..self.docs.len()).rev() {
                         if !self.docs[i].is_modified() {
@@ -685,44 +843,47 @@ impl App {
                     }
                 }
                 ui.separator();
-                if ui.add_enabled(has_doc, Button::new(t!("인쇄...", "Print...")).shortcut_text("Ctrl+P")).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("인쇄...", "Print...")).shortcut_text("Ctrl+P")).clicked() {
                     ui.close();
                     self.print_doc();
                 }
                 ui.separator();
-                if ui.button(t!("끝내기", "Exit")).clicked() {
+                if ui.add(crate::theme::mi(t!("끝내기", "Exit"))).clicked() {
                     ui.close();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
 
             ui.menu_button(t!("편집", "Edit"), |ui| {
+
+                ui.set_min_width(crate::theme::MENU_MIN_W);
                 let mut cmd = None;
-                if ui.add_enabled(can_undo, Button::new(t!("되돌리기", "Undo")).shortcut_text("Ctrl+Z")).clicked() {
+                if ui.add_enabled(can_undo, crate::theme::mi(t!("되돌리기", "Undo")).shortcut_text("Ctrl+Z")).clicked() {
                     if let Some(d) = self.doc() {
                         d.undo();
                     }
                     ui.close();
                 }
-                if ui.add_enabled(can_redo, Button::new(t!("다시 실행", "Redo")).shortcut_text("Ctrl+Shift+Z")).clicked() {
+                if ui.add_enabled(can_redo, crate::theme::mi(t!("다시 실행", "Redo")).shortcut_text("Ctrl+Shift+Z")).clicked() {
                     if let Some(d) = self.doc() {
                         d.redo();
                     }
                     ui.close();
                 }
                 ui.separator();
-                if ui.add_enabled(has_sel && can_edit, Button::new(t!("잘라내기", "Cut")).shortcut_text("Ctrl+X")).clicked() {
+                if ui.add_enabled(has_sel && can_edit, crate::theme::mi(t!("잘라내기", "Cut")).shortcut_text("Ctrl+X")).clicked() {
                     cmd = Some(MenuCmd::Cut);
                 }
-                if ui.add_enabled(has_sel, Button::new(t!("복사", "Copy")).shortcut_text("Ctrl+C")).clicked() {
+                if ui.add_enabled(has_sel, crate::theme::mi(t!("복사", "Copy")).shortcut_text("Ctrl+C")).clicked() {
                     cmd = Some(MenuCmd::Copy);
                 }
                 ui.add_enabled_ui(has_sel, |ui| {
-                    ui.menu_button(t!("다른 형식으로 복사", "Copy as"), |ui| {
+                    ui.menu_button(crate::theme::sub(t!("다른 형식으로 복사", "Copy as")), |ui| {
+                        ui.set_min_width(crate::theme::MENU_MIN_W);
                         use crate::export::Format;
                         for group in [&Format::SOURCE[..], &Format::FORMATTED[..]] {
                             for &f in group {
-                                if ui.button(f.label()).clicked() {
+                                if ui.add(crate::theme::mi(f.label())).clicked() {
                                     ui.close();
                                     self.copy_as(f);
                                 }
@@ -730,43 +891,43 @@ impl App {
                             ui.separator();
                         }
                         for f in [Format::HexValues, Format::Text] {
-                            if ui.button(f.label()).clicked() {
+                            if ui.add(crate::theme::mi(f.label())).clicked() {
                                 ui.close();
                                 self.copy_as(f);
                             }
                         }
                     });
                 });
-                if ui.add_enabled(can_edit, Button::new(t!("붙여넣기 삽입", "Paste insert")).shortcut_text("Ctrl+V")).clicked() {
+                if ui.add_enabled(can_edit, crate::theme::mi(t!("붙여넣기 삽입", "Paste insert")).shortcut_text("Ctrl+V")).clicked() {
                     cmd = Some(MenuCmd::PasteInsert);
                 }
-                if ui.add_enabled(can_edit, Button::new(t!("붙여넣기 덮어쓰기", "Paste overwrite")).shortcut_text("Ctrl+B")).clicked() {
+                if ui.add_enabled(can_edit, crate::theme::mi(t!("붙여넣기 덮어쓰기", "Paste overwrite")).shortcut_text("Ctrl+B")).clicked() {
                     cmd = Some(MenuCmd::PasteOverwrite);
                 }
-                if ui.add_enabled(can_edit, Button::new(t!("삭제", "Delete")).shortcut_text("Del")).clicked() {
+                if ui.add_enabled(can_edit, crate::theme::mi(t!("삭제", "Delete")).shortcut_text("Del")).clicked() {
                     cmd = Some(MenuCmd::Delete);
                 }
-                if ui.add_enabled(has_doc, Button::new(t!("현재 오프셋 복사", "Copy offset"))).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("현재 오프셋 복사", "Copy offset"))).clicked() {
                     cmd = Some(MenuCmd::CopyOffset);
                 }
                 ui.separator();
-                if ui.add_enabled(has_doc, Button::new(t!("전체 선택", "Select all")).shortcut_text("Ctrl+A")).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("전체 선택", "Select all")).shortcut_text("Ctrl+A")).clicked() {
                     cmd = Some(MenuCmd::SelectAll);
                 }
-                if ui.add_enabled(has_doc, Button::new(t!("블록 선택...", "Select block...")).shortcut_text("Ctrl+E")).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("블록 선택...", "Select block...")).shortcut_text("Ctrl+E")).clicked() {
                     cmd = Some(MenuCmd::SelectBlock);
                 }
                 ui.separator();
-                if ui.add_enabled(can_edit, Button::new(t!("바이트 삽입...", "Insert bytes..."))).clicked() {
+                if ui.add_enabled(can_edit, crate::theme::mi(t!("바이트 삽입...", "Insert bytes..."))).clicked() {
                     cmd = Some(MenuCmd::InsertBytes);
                 }
-                if ui.add_enabled(has_sel && can_edit, Button::new(t!("선택 영역 채우기...", "Fill selection..."))).clicked() {
+                if ui.add_enabled(has_sel && can_edit, crate::theme::mi(t!("선택 영역 채우기...", "Fill selection..."))).clicked() {
                     cmd = Some(MenuCmd::FillSelection);
                 }
                 ui.separator();
                 if let Some(d) = self.doc() {
-                    ui.checkbox(&mut d.insert_mode, t!("삽입 모드 (Insert)", "Insert mode (Insert)"));
-                    ui.checkbox(&mut d.readonly, t!("읽기 전용", "Read-only"));
+                    crate::theme::check(ui, &mut d.insert_mode, t!("삽입 모드 (Insert)", "Insert mode (Insert)"));
+                    crate::theme::check(ui, &mut d.readonly, t!("읽기 전용", "Read-only"));
                 }
                 if let Some(c) = cmd {
                     ui.close();
@@ -775,24 +936,26 @@ impl App {
             });
 
             ui.menu_button(t!("찾기", "Find"), |ui| {
-                if ui.add_enabled(has_doc, Button::new(t!("찾기...", "Find...")).shortcut_text("Ctrl+F")).clicked() {
+
+                ui.set_min_width(crate::theme::MENU_MIN_W);
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("찾기...", "Find...")).shortcut_text("Ctrl+F")).clicked() {
                     ui.close();
                     self.open_search(false);
                 }
-                if ui.add_enabled(has_doc, Button::new(t!("다음 찾기", "Find next")).shortcut_text("F3")).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("다음 찾기", "Find next")).shortcut_text("F3")).clicked() {
                     ui.close();
                     self.find_again(true);
                 }
-                if ui.add_enabled(has_doc, Button::new(t!("뒤로 다시 찾기", "Find previous")).shortcut_text("Shift+F3")).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("뒤로 다시 찾기", "Find previous")).shortcut_text("Shift+F3")).clicked() {
                     ui.close();
                     self.find_again(false);
                 }
-                if ui.add_enabled(has_doc, Button::new(t!("바꾸기...", "Replace...")).shortcut_text("Ctrl+R")).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("바꾸기...", "Replace...")).shortcut_text("Ctrl+R")).clicked() {
                     ui.close();
                     self.open_search(true);
                 }
                 ui.separator();
-                if ui.add_enabled(has_doc, Button::new(t!("이동...", "Go to...")).shortcut_text("Ctrl+G")).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("이동...", "Go to...")).shortcut_text("Ctrl+G")).clicked() {
                     self.goto.open = true;
             self.goto.focus = true;
                     self.goto.error = None;
@@ -801,52 +964,68 @@ impl App {
             });
 
             ui.menu_button(t!("보기", "View"), |ui| {
+
+                ui.set_min_width(crate::theme::MENU_MIN_W);
                 let v = &mut self.cfg.view;
                 let mut changed = false;
-                changed |= ui.radio_value(&mut v.mode, DisplayMode::HexAndText, t!("16진수와 텍스트", "Hex and text")).clicked();
-                changed |= ui.radio_value(&mut v.mode, DisplayMode::Hex, t!("16진수만", "Hex only")).clicked();
-                changed |= ui.radio_value(&mut v.mode, DisplayMode::Text, t!("텍스트만", "Text only")).clicked();
+                changed |= crate::theme::radio_value(ui, &mut v.mode, DisplayMode::HexAndText, t!("16진수와 텍스트", "Hex and text")).clicked();
+                changed |= crate::theme::radio_value(ui, &mut v.mode, DisplayMode::Hex, t!("16진수만", "Hex only")).clicked();
+                changed |= crate::theme::radio_value(ui, &mut v.mode, DisplayMode::Text, t!("텍스트만", "Text only")).clicked();
                 ui.separator();
-                if ui.button(t!("행당 바이트...", "Bytes per row...")).clicked() {
+                if ui.add(crate::theme::mi(t!("행당 바이트...", "Bytes per row..."))).clicked() {
                     self.bpr.text = v.bytes_per_row.to_string();
                     self.bpr.open = true;
                     ui.close();
                 }
-                changed |= ui.checkbox(&mut v.fit_to_window, t!("창 너비에 맞추기", "Fit to window width")).changed();
-                ui.menu_button(t!("바이트 그룹 크기", "Byte grouping"), |ui| {
+                changed |= crate::theme::check(ui, &mut v.fit_to_window, t!("창 너비에 맞추기", "Fit to window width")).changed();
+                ui.menu_button(crate::theme::sub(t!("바이트 그룹 크기", "Byte grouping")), |ui| {
+                    ui.set_min_width(crate::theme::MENU_MIN_W);
                     for g in [1usize, 2, 4, 8, 16] {
-                        changed |= ui.radio_value(&mut v.group, g, g.to_string()).clicked();
+                        changed |= crate::theme::radio_value(ui, &mut v.group, g, g.to_string()).clicked();
                     }
                 });
-                ui.menu_button(t!("텍스트 인코딩", "Character set"), |ui| {
+                ui.menu_button(crate::theme::sub(t!("텍스트 인코딩", "Character set")), |ui| {
+                    ui.set_min_width(crate::theme::MENU_MIN_W);
                     for e in Encoding::ALL {
-                        changed |= ui.radio_value(&mut v.encoding, e, e.label()).clicked();
+                        changed |= crate::theme::radio_value(ui, &mut v.encoding, e, e.label()).clicked();
                     }
                 });
-                ui.menu_button(t!("오프셋 표시 진법", "Offset base"), |ui| {
-                    changed |= ui.radio_value(&mut v.offset_base, OffsetBase::Hex, t!("16진수", "Hexadecimal")).clicked();
-                    changed |= ui.radio_value(&mut v.offset_base, OffsetBase::Dec, t!("10진수", "Decimal")).clicked();
-                    changed |= ui.radio_value(&mut v.offset_base, OffsetBase::Oct, t!("8진수", "Octal")).clicked();
+                ui.menu_button(crate::theme::sub(t!("오프셋 표시 진법", "Offset base")), |ui| {
+                    ui.set_min_width(crate::theme::MENU_MIN_W);
+                    changed |= crate::theme::radio_value(ui, &mut v.offset_base, OffsetBase::Hex, t!("16진수", "Hexadecimal")).clicked();
+                    changed |= crate::theme::radio_value(ui, &mut v.offset_base, OffsetBase::Dec, t!("10진수", "Decimal")).clicked();
+                    changed |= crate::theme::radio_value(ui, &mut v.offset_base, OffsetBase::Oct, t!("8진수", "Octal")).clicked();
                 });
-                changed |= ui.checkbox(&mut v.upper_hex, t!("16진수 대문자", "Uppercase hex")).changed();
+                changed |= crate::theme::check(ui, &mut v.upper_hex, t!("16진수 대문자", "Uppercase hex")).changed();
                 ui.horizontal(|ui| {
+                    ui.add_space(crate::theme::MENU_GUTTER + ui.spacing().button_padding.x + ui.spacing().icon_spacing);
                     ui.label(t!("글꼴 크기", "Font size"));
                     changed |= ui.add(egui::DragValue::new(&mut v.font_size).range(8.0..=40.0).speed(0.2)).changed();
                 });
-                if ui.checkbox(&mut self.cfg.dark, t!("어두운 테마", "Dark theme")).changed() {
-                    ctx.set_visuals(if self.cfg.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+                ui.menu_button(crate::theme::sub(t!("줄 간격", "Line spacing")), |ui| {
+                    ui.set_min_width(crate::theme::MENU_MIN_W);
+                    for (k, ko, en) in crate::hexview::LINE_SPACINGS {
+                        let label = if crate::i18n::is_ko() { ko } else { en };
+                        if crate::theme::radio(ui, (v.line_spacing - k).abs() < 0.01, label).clicked() {
+                            v.line_spacing = k;
+                            changed = true;
+                        }
+                    }
+                });                if crate::theme::check(ui, &mut self.cfg.dark, t!("어두운 테마", "Dark theme")).changed() {
+                    apply_theme(&ctx, self.cfg.dark);
                     changed = true;
                 }
                 ui.separator();
-                if ui.add_enabled(has_doc && !modified, Button::new(t!("새로 고침", "Refresh")).shortcut_text("F5")).clicked() {
+                if ui.add_enabled(has_doc && !modified, crate::theme::mi(t!("새로 고침", "Refresh")).shortcut_text("F5")).clicked() {
                     if let Some(d) = self.docs.get_mut(self.active) {
                         d.reload();
                     }
                     ui.close();
                 }
-                ui.menu_button("Language / 언어", |ui| {
-                    let mut pick = |ui: &mut Ui, l: Option<crate::i18n::Lang>, label: &str, cfg: &mut Config| {
-                        if ui.radio(cfg.lang == l, label).clicked() {
+                ui.menu_button(crate::theme::sub("Language / 언어"), |ui| {
+                    ui.set_min_width(crate::theme::MENU_MIN_W);
+                    let pick = |ui: &mut Ui, l: Option<crate::i18n::Lang>, label: &str, cfg: &mut Config| {
+                        if crate::theme::radio(ui, cfg.lang == l, label).clicked() {
                             cfg.lang = l;
                             cfg.apply_lang();
                             cfg.save();
@@ -859,18 +1038,20 @@ impl App {
                     }
                 });
                 ui.separator();
-                ui.menu_button(t!("도구 모음", "Toolbars"), |ui| {
-                    changed |= ui.checkbox(&mut self.cfg.show_std_toolbar, t!("표준", "Standard")).changed();
-                    changed |= ui.checkbox(&mut self.cfg.show_fmt_toolbar, t!("형식", "Format")).changed();
+                ui.menu_button(crate::theme::sub(t!("도구 모음", "Toolbars")), |ui| {
+                    ui.set_min_width(crate::theme::MENU_MIN_W);
+                    changed |= crate::theme::check(ui, &mut self.cfg.show_std_toolbar, t!("표준", "Standard")).changed();
+                    changed |= crate::theme::check(ui, &mut self.cfg.show_fmt_toolbar, t!("형식", "Format")).changed();
                     ui.separator();
-                    if ui.button(t!("사용자 지정...", "Customize...")).clicked() {
+                    if ui.add(crate::theme::mi(t!("사용자 지정...", "Customize..."))).clicked() {
                         ui.close();
                         self.open_toolbar_customize();
                     }
                 });
-                ui.checkbox(&mut self.tools.show_inspector, t!("데이터 변환기", "Data inspector"));
-                ui.checkbox(&mut self.tools.dev.show_sections, t!("메모리 섹션 목록", "Memory sections"));
-                if ui.checkbox(&mut self.tools.show_results, t!("결과 (체크섬 · 검색 결과)", "Results (checksums · search results)")).clicked() {
+                crate::theme::check(ui, &mut self.tools.show_inspector, t!("데이터 변환기", "Data inspector"));
+                crate::theme::check(ui, &mut self.tools.structure.show, t!("구조 (파일 형식 분석)", "Structure (file format)"));
+                crate::theme::check(ui, &mut self.tools.dev.show_sections, t!("메모리 섹션 목록", "Memory sections"));
+                if crate::theme::check(ui, &mut self.tools.show_results, t!("결과 (체크섬 · 검색 결과)", "Results (checksums · search results)")).clicked() {
                     ui.close();
                 }
                 if changed {
@@ -879,29 +1060,32 @@ impl App {
             });
 
             ui.menu_button(t!("분석", "Analysis"), |ui| {
-                if ui.add_enabled(has_doc, Button::new(t!("체크섬...", "Checksums..."))).clicked() {
+
+                ui.set_min_width(crate::theme::MENU_MIN_W);
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("체크섬...", "Checksums..."))).clicked() {
                     ui.close();
                     self.tools.checksum.open = true;
                 }
-                if ui.add_enabled(has_doc, Button::new(t!("통계", "Statistics"))).clicked() {
+                if ui.add_enabled(has_doc, crate::theme::mi(t!("통계", "Statistics"))).clicked() {
                     ui.close();
                     self.start_stats();
                 }
-                ui.menu_button(t!("파일 비교", "File compare"), |ui| {
-                    if ui.add_enabled(has_doc, Button::new(t!("비교...", "Compare...")).shortcut_text("Ctrl+K")).clicked() {
+                ui.menu_button(crate::theme::sub(t!("파일 비교", "File compare")), |ui| {
+                    ui.set_min_width(crate::theme::MENU_MIN_W);
+                    if ui.add_enabled(has_doc, crate::theme::mi(t!("비교...", "Compare...")).shortcut_text("Ctrl+K")).clicked() {
                         ui.close();
                         self.open_compare();
                     }
                     let cmp = self.tools.compare.active.is_some();
-                    if ui.add_enabled(cmp, Button::new(t!("다음 차이", "Next difference")).shortcut_text("F6")).clicked() {
+                    if ui.add_enabled(cmp, crate::theme::mi(t!("다음 차이", "Next difference")).shortcut_text("F6")).clicked() {
                         ui.close();
                         self.compare_step(true);
                     }
-                    if ui.add_enabled(cmp, Button::new(t!("이전 차이", "Previous difference")).shortcut_text("Shift+F6")).clicked() {
+                    if ui.add_enabled(cmp, crate::theme::mi(t!("이전 차이", "Previous difference")).shortcut_text("Shift+F6")).clicked() {
                         ui.close();
                         self.compare_step(false);
                     }
-                    if ui.add_enabled(cmp, Button::new(t!("비교 끝내기", "Stop comparing"))).clicked() {
+                    if ui.add_enabled(cmp, crate::theme::mi(t!("비교 끝내기", "Stop comparing"))).clicked() {
                         ui.close();
                         self.tools.compare.active = None;
                     }
@@ -909,57 +1093,62 @@ impl App {
             });
 
             ui.menu_button(t!("도구", "Tools"), |ui| {
+
+                ui.set_min_width(crate::theme::MENU_MIN_W);
                 self.device_menu_items(ui);
                 ui.separator();
-                ui.menu_button(t!("파일 도구", "File tools"), |ui| {
-                    if ui.button(t!("분할...", "Split...")).clicked() {
+                ui.menu_button(crate::theme::sub(t!("파일 도구", "File tools")), |ui| {
+                    ui.set_min_width(crate::theme::MENU_MIN_W);
+                    if ui.add(crate::theme::mi(t!("분할...", "Split..."))).clicked() {
                         ui.close();
                         self.open_split();
                     }
-                    if ui.button(t!("연결...", "Concatenate...")).clicked() {
+                    if ui.add(crate::theme::mi(t!("연결...", "Concatenate..."))).clicked() {
                         ui.close();
                         self.tools.io.concat.open = true;
                     }
-                    if ui.button(t!("안전하게 삭제 (Shredder)...", "Shred files (secure delete)...")).clicked() {
+                    if ui.add(crate::theme::mi(t!("안전하게 삭제 (Shredder)...", "Shred files (secure delete)..."))).clicked() {
                         ui.close();
                         self.tools.io.shred.open = true;
                     }
                 });
-                if ui.button(t!("디스크 복제...", "Disk clone...")).clicked() {
+                if ui.add(crate::theme::mi(t!("디스크 복제...", "Disk clone..."))).clicked() {
                     ui.close();
                     self.open_clone_dialog();
                 }
                 ui.separator();
-                if ui.checkbox(&mut self.cfg.disk_ro_default, t!("기본적으로 디스크를 읽기 전용으로 열기", "Open disks read-only by default")).changed() {
+                if crate::theme::check(ui, &mut self.cfg.disk_ro_default, t!("기본적으로 디스크를 읽기 전용으로 열기", "Open disks read-only by default")).changed() {
                     self.cfg.save();
                 }
-                if ui.checkbox(&mut self.cfg.disk_write_warn, t!("쓰기 권한으로 디스크 열 때 알리기", "Warn when opening a disk with write access")).changed() {
+                if crate::theme::check(ui, &mut self.cfg.disk_write_warn, t!("쓰기 권한으로 디스크 열 때 알리기", "Warn when opening a disk with write access")).changed() {
                     self.cfg.save();
                 }
-                if !crate::disk::is_admin() && ui.button(t!("관리자 권한으로 다시 시작", "Restart as administrator")).clicked() {
+                if !crate::disk::is_admin() && ui.add(crate::theme::mi(t!("관리자 권한으로 다시 시작", "Restart as administrator"))).clicked() {
                     ui.close();
                     self.restart_as_admin();
                 }
                 ui.separator();
-                if ui.checkbox(&mut self.cfg.make_backup, t!("저장할 때 백업 파일(.bak) 만들기", "Create backup (.bak) when saving")).changed() {
+                if crate::theme::check(ui, &mut self.cfg.make_backup, t!("저장할 때 백업 파일(.bak) 만들기", "Create backup (.bak) when saving")).changed() {
                     self.cfg.save();
                 }
                 ui.separator();
-                if ui.button(t!("설정...", "Options...")).clicked() {
+                if ui.add(crate::theme::mi(t!("설정...", "Options..."))).clicked() {
                     ui.close();
                     self.open_options(None);
                 }
             });
 
             ui.menu_button(t!("창", "Window"), |ui| {
+
+                ui.set_min_width(crate::theme::MENU_MIN_W);
                 for l in [WinLayout::Maximized, WinLayout::Cascade, WinLayout::TileHorizontal, WinLayout::TileVertical] {
-                    if ui.radio(self.layout == l, l.label()).clicked() {
+                    if crate::theme::radio(ui, self.layout == l, l.label()).clicked() {
                         self.set_layout(l);
                         ui.close();
                     }
                 }
                 ui.separator();
-                if ui.add_enabled(!self.docs.is_empty(), Button::new(t!("모두 닫기", "Close all"))).clicked() {
+                if ui.add_enabled(!self.docs.is_empty(), crate::theme::mi(t!("모두 닫기", "Close all"))).clicked() {
                     ui.close();
                     for i in (0..self.docs.len()).rev() {
                         self.request_close(i);
@@ -972,18 +1161,20 @@ impl App {
                 for i in 0..self.docs.len() {
                     let d = &self.docs[i];
                     let label = format!("{}{}", d.title, if d.is_modified() { " *" } else { "" });
-                    if ui.radio(self.active == i, label).clicked() {
+                    if crate::theme::radio(ui, self.active == i, label).clicked() {
                         self.active = i;
                         ui.close();
                     }
                 }
                 if self.docs.is_empty() {
-                    ui.add_enabled(false, Button::new(t!("(열린 창 없음)", "(no open windows)")));
+                    ui.add_enabled(false, crate::theme::mi(t!("(열린 창 없음)", "(no open windows)")));
                 }
             });
 
             ui.menu_button(t!("도움말", "Help"), |ui| {
-                if ui.button(t!("정보", "About")).clicked() {
+
+                ui.set_min_width(crate::theme::MENU_MIN_W);
+                if ui.add(crate::theme::mi(t!("정보", "About"))).clicked() {
                     self.about = true;
                     ui.close();
                 }
@@ -992,61 +1183,75 @@ impl App {
     }
 
     fn tabs(&mut self, ui: &mut Ui) {
+        // 편집기 탭: 활성 탭은 진한 글자 + 아래 파란 줄, 나머지는 흐린 글자, 탭 사이는 짧은 세로선.
+        // 닫기 단추는 마우스가 올라간 탭에만, 고친 문서는 그 자리에 ● 표시. 줄 맨 아래에 가는 선 하나.
         let mut close = None;
-        ui.horizontal_wrapped(|ui| {
-            for i in 0..self.docs.len() {
-                let d = &self.docs[i];
-                let label = format!("{}{}", d.title, if d.is_modified() { " *" } else { "" });
-                let r = ui.selectable_label(self.active == i, label);
-                if r.clicked() {
-                    self.active = i;
+        let tk = *crate::theme::tokens(ui.visuals().dark_mode);
+        let font = egui::FontId::proportional(13.0);
+        let h = 34.0;
+        // 줄 맨 아래 가는 선은 탭 뒤에 깔리도록 자리를 먼저 잡는다
+        let rule = ui.painter().add(egui::Shape::Noop);
+        egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for i in 0..self.docs.len() {
+                    let d = &self.docs[i];
+                    let active = self.active == i;
+                    let text_col = if active { tk.text } else { tk.text_weak };
+                    let galley = ui.painter().layout_no_wrap(d.title.clone(), font.clone(), text_col);
+                    let (pad, btn) = (14.0, 16.0);
+                    let w = pad + galley.size().x + 8.0 + btn + 10.0;
+                    let (rect, r) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+                    let hovered = r.hovered();
+                    let p = ui.painter();
+                    if hovered && !active {
+                        p.rect_filled(rect, egui::CornerRadius::ZERO, tk.faint);
+                    }
+                    // 탭 사이 세로 가는 선, 활성 탭은 아래에 파란 줄
+                    p.vline(rect.right() - 0.5, egui::Rangef::new(rect.top() + 7.0, rect.bottom() - 7.0), egui::Stroke::new(1.0, tk.border));
+                    if active {
+                        p.hline(rect.x_range(), rect.bottom() - 1.0, egui::Stroke::new(2.0, tk.accent));
+                    }
+                    p.galley(egui::pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0), galley, text_col);
+                    let br = egui::Rect::from_center_size(egui::pos2(rect.right() - 10.0 - btn / 2.0, rect.center().y), egui::vec2(btn, btn));
+                    let br_resp = ui.interact(br, egui::Id::unique(("tab_close", d.uid)), egui::Sense::click());
+                    if br_resp.hovered() {
+                        ui.painter().rect_filled(br, egui::CornerRadius::same(3), tk.control_hover);
+                    }
+                    if d.is_modified() && !br_resp.hovered() {
+                        // 고친 문서: 닫기 단추 자리에 점 (단추에 마우스를 올리면 ×)
+                        ui.painter().circle_filled(br.center(), 4.0, text_col);
+                    } else if hovered || br_resp.hovered() {
+                        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, crate::theme::ICON_CLOSE, egui::FontId::new(9.0, egui::FontFamily::Name("icons".into())), text_col);
+                    }                    if br_resp.clicked() {
+                        close = Some(i);
+                    } else if r.clicked() {
+                        self.active = i;
+                    }
+                    if r.middle_clicked() {
+                        close = Some(i);
+                    }
+                    let tip = match &d.path {
+                        Some(p) => p.display().to_string(),
+                        None => d.title.clone(),
+                    };
+                    let tip = if d.is_modified() { format!("{tip}\n{}", t!("저장하지 않은 변경 있음", "Unsaved changes")) } else { tip };
+                    r.on_hover_text(tip);
+                    br_resp.on_hover_text(t!("닫기 (Ctrl+W)", "Close (Ctrl+W)"));
                 }
-                if r.middle_clicked() {
-                    close = Some(i);
-                }
-                if let Some(p) = &d.path {
-                    r.on_hover_text(p.display().to_string());
-                }
-                if ui.small_button("×").on_hover_text(t!("닫기", "Close")).clicked() {
-                    close = Some(i);
-                }
-                ui.separator();
-            }
+            });
         });
+        let full = ui.max_rect();
+        ui.painter().set(rule, egui::Shape::hline(full.x_range(), full.bottom() - 0.5, egui::Stroke::new(1.0, tk.border)));
         if let Some(i) = close {
             self.request_close(i);
         }
     }
 
-    fn status_bar(&mut self, ui: &mut Ui) {
-        let base = self.cfg.view.offset_base;
-        ui.horizontal(|ui| {
-            if let Some(d) = self.docs.get(self.active) {
-                ui.label(tf!("오프셋({}): {}", "Offset({}): {}", base.suffix(), base.format(d.caret, 1)));
-                ui.separator();
-                if let Some((s, e)) = d.selection() {
-                    ui.label(tf!("블록({}): {}-{}  길이({}): {}", "Block({}): {}-{}  Length({}): {}", base.suffix(), base.format(s, 1), base.format(e - 1, 1), base.suffix(), base.format(e - s, 1)));
-                    ui.separator();
-                }
-                ui.label(tf!("크기: {} 바이트", "Size: {} bytes", d.len()));
-                ui.separator();
-                ui.label(if d.readonly { t!("읽기 전용", "Read-only") } else if d.insert_mode { t!("삽입", "Insert") } else { t!("덮어쓰기", "Overwrite") });
-            }
-            if !self.status.is_empty() {
-                ui.separator();
-                ui.label(&self.status);
-            }
-        });
-    }
-
     // ── 대화상자 ─────────────────────────────────────
 
     fn base_radio(ui: &mut Ui, base: &mut OffsetBase) {
-        ui.horizontal(|ui| {
-            ui.radio_value(base, OffsetBase::Hex, t!("16진수", "Hexadecimal"));
-            ui.radio_value(base, OffsetBase::Dec, t!("10진수", "Decimal"));
-            ui.radio_value(base, OffsetBase::Oct, t!("8진수", "Octal"));
-        });
+        crate::theme::segmented(ui, base, &[(OffsetBase::Hex, t!("16진수", "Hex")), (OffsetBase::Dec, t!("10진수", "Decimal")), (OffsetBase::Oct, t!("8진수", "Octal"))]);
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -1066,31 +1271,40 @@ impl App {
         if self.goto.open {
             let mut open = true;
             let mut go = false;
-            egui::Window::new(t!("이동", "Go")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let mut cancel = false;
+            crate::theme::dialog(t!("이동", "Go to")).open(&mut open).show(ctx, |ui| {
                 let base = self.goto.base.get_or_insert(view_base);
-                ui.horizontal(|ui| {
-                    ui.label(t!("오프셋:", "Offset:"));
-                    let r = ui.text_edit_singleline(&mut self.goto.text);
+                crate::theme::form(ui, "goto_form", |ui| {
+                    crate::theme::label(ui, t!("오프셋", "Offset"));
+                    let r = ui.add(crate::theme::field(&mut self.goto.text).hint_text(t!("예: 1A0, +20, -10", "e.g. 1A0, +20, -10")));
                     if std::mem::take(&mut self.goto.focus) {
                         r.request_focus();
                     }
                     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         go = true;
                     }
+                    ui.end_row();
+                    crate::theme::label(ui, t!("진법", "Base"));
+                    Self::base_radio(ui, base);
+                    ui.end_row();
+                    crate::theme::label(ui, t!("기준", "From"));
+                    crate::theme::segmented(ui, &mut self.goto.rel, &[(0, t!("처음", "Start")), (1, t!("현재 ↓", "Caret ↓")), (2, t!("현재 ↑", "Caret ↑")), (3, t!("끝", "End"))]);
+                    ui.end_row();
                 });
-                Self::base_radio(ui, base);
-                ui.label(t!("기준:", "Relative to:"));
-                ui.radio_value(&mut self.goto.rel, 0, t!("처음부터", "Beginning"));
-                ui.radio_value(&mut self.goto.rel, 1, t!("현재 위치에서 앞으로", "Current position, forward"));
-                ui.radio_value(&mut self.goto.rel, 2, t!("현재 위치에서 뒤로", "Current position, backward"));
-                ui.radio_value(&mut self.goto.rel, 3, t!("끝에서 뒤로", "End, backward"));
-                if let Some(e) = &self.goto.error {
-                    ui.colored_label(egui::Color32::RED, e);
-                }
-                if ui.button(t!("확인", "OK")).clicked() {
-                    go = true;
-                }
+                crate::theme::note(ui, match self.goto.rel {
+                    0 => t!("파일 처음에서 센 위치로 갑니다.", "Counts from the start of the file."),
+                    1 => t!("현재 위치에서 그만큼 앞(뒤쪽 주소)으로 갑니다. +를 붙여도 됩니다.", "Moves forward from the caret. You can also type a leading +."),
+                    2 => t!("현재 위치에서 그만큼 뒤(앞쪽 주소)로 갑니다. -를 붙여도 됩니다.", "Moves backward from the caret. You can also type a leading -."),
+                    _ => t!("파일 끝에서 센 위치로 갑니다.", "Counts back from the end of the file."),
+                });
+                crate::theme::error_line(ui, self.goto.error.as_deref());
+                let (ok, c) = crate::theme::ok_cancel(ui, t!("이동", "Go"));
+                go |= ok;
+                cancel = c;
             });
+            if cancel {
+                open = false;
+            }
             if go {
                 let base = self.goto.base.unwrap_or(view_base);
                 let mut text = self.goto.text.trim().to_string();
@@ -1129,25 +1343,31 @@ impl App {
         if self.block.open {
             let mut open = true;
             let mut ok = false;
-            egui::Window::new(t!("블록 선택", "Select block")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let mut cancel = false;
+            crate::theme::dialog(t!("블록 선택", "Select block")).open(&mut open).show(ctx, |ui| {
                 let base = self.block.base.get_or_insert(view_base);
-                egui::Grid::new("blk").show(ui, |ui| {
-                    ui.label(t!("시작 오프셋:", "Start offset:"));
-                    ui.text_edit_singleline(&mut self.block.start);
+                crate::theme::form(ui, "blk_form", |ui| {
+                    crate::theme::label(ui, t!("시작", "Start"));
+                    ui.add(crate::theme::field(&mut self.block.start));
                     ui.end_row();
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.block.use_length, false, t!("끝 오프셋", "End offset"));
-                        ui.radio_value(&mut self.block.use_length, true, t!("길이", "Length"));
-                    });
-                    ui.text_edit_singleline(&mut self.block.end);
+                    crate::theme::label(ui, t!("끝 지정", "End by"));
+                    crate::theme::segmented(ui, &mut self.block.use_length, &[(false, t!("끝 오프셋", "End offset")), (true, t!("길이", "Length"))]);
+                    ui.end_row();
+                    crate::theme::label(ui, if self.block.use_length { t!("길이", "Length") } else { t!("끝", "End") });
+                    ui.add(crate::theme::field(&mut self.block.end));
+                    ui.end_row();
+                    crate::theme::label(ui, t!("진법", "Base"));
+                    Self::base_radio(ui, base);
                     ui.end_row();
                 });
-                Self::base_radio(ui, base);
-                if let Some(e) = &self.block.error {
-                    ui.colored_label(egui::Color32::RED, e);
-                }
-                ok = ui.button(t!("확인", "OK")).clicked();
+                crate::theme::error_line(ui, self.block.error.as_deref());
+                let (o, c) = crate::theme::ok_cancel(ui, t!("선택", "Select"));
+                ok = o;
+                cancel = c;
             });
+            if cancel {
+                open = false;
+            }
             if ok {
                 let base = self.block.base.unwrap_or(view_base);
                 let s = parse_num(&self.block.start, base);
@@ -1172,13 +1392,24 @@ impl App {
         if self.bpr.open {
             let mut open = true;
             let mut ok = false;
-            egui::Window::new(t!("행당 바이트", "Bytes per row")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(t!("행당 바이트:", "Bytes per row:"));
-                    ui.text_edit_singleline(&mut self.bpr.text);
+            let mut cancel = false;
+            crate::theme::dialog(t!("행당 바이트", "Bytes per row")).open(&mut open).min_width(320.0).show(ctx, |ui| {
+                crate::theme::form(ui, "bpr_form", |ui| {
+                    crate::theme::label(ui, t!("바이트 수", "Bytes"));
+                    let r = ui.add(crate::theme::field(&mut self.bpr.text).desired_width(120.0));
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        ok = true;
+                    }
+                    ui.end_row();
                 });
-                ok = ui.button(t!("확인", "OK")).clicked();
+                crate::theme::note(ui, t!("1에서 1024 사이", "Between 1 and 1024"));
+                let (o, c) = crate::theme::ok_cancel(ui, t!("확인", "OK"));
+                ok |= o;
+                cancel = c;
             });
+            if cancel {
+                open = false;
+            }
             if ok {
                 if let Ok(n) = self.bpr.text.trim().parse::<usize>() {
                     if (1..=1024).contains(&n) {
@@ -1196,23 +1427,29 @@ impl App {
         if self.insert.open {
             let mut open = true;
             let mut ok = false;
-            egui::Window::new(t!("바이트 삽입", "Insert bytes")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let mut cancel = false;
+            crate::theme::dialog(t!("바이트 삽입", "Insert bytes")).open(&mut open).show(ctx, |ui| {
                 let base = self.insert.base.get_or_insert(OffsetBase::Dec);
-                ui.horizontal(|ui| {
-                    ui.label(t!("바이트 수:", "Byte count:"));
-                    ui.text_edit_singleline(&mut self.insert.count);
+                crate::theme::form(ui, "ins_form", |ui| {
+                    crate::theme::label(ui, t!("바이트 수", "Count"));
+                    ui.add(crate::theme::field(&mut self.insert.count));
+                    ui.end_row();
+                    crate::theme::label(ui, t!("진법", "Base"));
+                    Self::base_radio(ui, base);
+                    ui.end_row();
+                    crate::theme::label(ui, t!("채울 값", "Pattern"));
+                    ui.add(crate::theme::field(&mut self.insert.pattern).hint_text(t!("16진수, 비우면 00", "hex, empty = 00")));
+                    ui.end_row();
                 });
-                Self::base_radio(ui, base);
-                ui.horizontal(|ui| {
-                    ui.label(t!("채우기 패턴 (16진):", "Fill pattern (hex):"));
-                    ui.text_edit_singleline(&mut self.insert.pattern);
-                });
-                ui.label(t!("패턴을 비우면 00으로 채웁니다. 캐럿 위치에 삽입합니다.", "An empty pattern fills with 00. Bytes are inserted at the caret."));
-                if let Some(e) = &self.insert.error {
-                    ui.colored_label(egui::Color32::RED, e);
-                }
-                ok = ui.button(t!("확인", "OK")).clicked();
+                crate::theme::note(ui, t!("커서 위치에 삽입합니다.", "Bytes are inserted at the caret."));
+                crate::theme::error_line(ui, self.insert.error.as_deref());
+                let (o, c) = crate::theme::ok_cancel(ui, t!("삽입", "Insert"));
+                ok = o;
+                cancel = c;
             });
+            if cancel {
+                open = false;
+            }
             if ok {
                 let base = self.insert.base.unwrap_or(OffsetBase::Dec);
                 let pat = if self.insert.pattern.trim().is_empty() { Some(vec![0u8]) } else { parse_hex(&self.insert.pattern) };
@@ -1236,20 +1473,26 @@ impl App {
 
         // 정보
         if self.about {
-            egui::Window::new(t!("정보", "About")).open(&mut self.about).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.heading("rhex");
-                ui.label(tf!("버전 {}", "Version {}", env!("CARGO_PKG_VERSION")));
+            let mut close = false;
+            crate::theme::dialog(t!("정보", "About")).open(&mut self.about).min_width(340.0).show(ctx, |ui| {
+                ui.label(egui::RichText::new("rhex").size(22.0).strong());
+                crate::theme::note(ui, &tf!("버전 {}", "Version {}", env!("CARGO_PKG_VERSION")));
+                ui.add_space(4.0);
                 ui.label(t!("Rust로 작성한 Windows용 헥스 편집기", "Hex editor for Windows written in Rust"));
+                close = crate::theme::footer(ui, |ui| ui.add(crate::theme::primary(ui, t!("닫기", "Close"))).clicked());
             });
+            if close {
+                self.about = false;
+            }
         }
 
         // 오류·알림 메시지
         if let Some(msg) = self.message.clone() {
-            let m = egui::Modal::new(egui::Id::unique("msg")).show(ctx, |ui| {
+            let m = crate::theme::modal(ctx, "msg").show(ctx, |ui| {
                 ui.set_max_width(420.0);
-                ui.label(msg);
-                ui.add_space(8.0);
-                if ui.button(t!("확인", "OK")).clicked() {
+                ui.set_min_width(300.0);
+                ui.add(egui::Label::new(msg).wrap());
+                if crate::theme::footer(ui, |ui| ui.add(crate::theme::primary(ui, t!("확인", "OK"))).clicked()) {
                     ui.close();
                 }
             });
@@ -1261,7 +1504,7 @@ impl App {
         // 텍스트에 NUL이 있어 U+FFFD로 바꿨다는 알림 (HxD와 같은 내용, '다시 보지 않기' 가능)
         if let Some(clip) = self.filter_note {
             let mut hide = false;
-            let m = egui::Modal::new(egui::Id::new("filter_note")).show(ctx, |ui| {
+            let m = crate::theme::modal(ctx, "filter_note").show(ctx, |ui| {
                 ui.set_max_width(460.0);
                 if clip {
                     ui.label(t!(
@@ -1275,9 +1518,8 @@ impl App {
                     ));
                 }
                 ui.add_space(6.0);
-                ui.checkbox(&mut hide, t!("이 알림을 다시 표시하지 않기", "Don't show this message again"));
-                ui.add_space(4.0);
-                if ui.button(t!("확인", "OK")).clicked() {
+                crate::theme::tick(ui, &mut hide, t!("이 알림을 다시 표시하지 않기", "Don't show this message again"));
+                if crate::theme::footer(ui, |ui| ui.add(crate::theme::primary(ui, t!("확인", "OK"))).clicked()) {
                     ui.close();
                 }
             });
@@ -1310,18 +1552,19 @@ impl App {
                 Some(idx) => {
                     let title = self.docs[idx].title.clone();
                     let mut choice = None;
-                    egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
+                    crate::theme::modal(ctx, "unsaved").show(ctx, |ui| {
+                        ui.set_min_width(360.0);
+                        crate::theme::modal_title(ui, t!("저장하지 않은 변경", "Unsaved changes"));
                         ui.label(tf!("\"{title}\"의 변경 내용을 저장할까요?", "Save changes to \"{title}\"?"));
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui.button(t!("저장", "Save")).clicked() {
+                        crate::theme::footer(ui, |ui| {
+                            if ui.add(crate::theme::primary(ui, t!("저장", "Save"))).clicked() {
                                 choice = Some(0);
                             }
-                            if ui.button(t!("저장 안 함", "Don't save")).clicked() {
-                                choice = Some(1);
-                            }
-                            if ui.button(t!("취소", "Cancel")).clicked() {
+                            if ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked() {
                                 choice = Some(2);
+                            }
+                            if ui.add(crate::theme::secondary(t!("저장 안 함", "Don't save"))).clicked() {
+                                choice = Some(1);
                             }
                         });
                     });
@@ -1355,8 +1598,30 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Remember where the main window was, for the next run
+    fn on_exit(&mut self) {
+        #[cfg(debug_assertions)]
+        if self.shot.is_some() {
+            return; // screenshot runs resize the window on purpose
+        }
+        if let Some((r, max)) = crate::winplace::current(self.hwnd) {
+            if self.cfg.window != Some(r) || self.cfg.window_max != max {
+                self.cfg.window = Some(r);
+                self.cfg.window_max = max;
+                // Change only the window keys of the file as it is now: another rhex (an
+                // administrator window, or a second one) may have saved other settings meanwhile
+                let mut on_disk = crate::config::Config::load();
+                on_disk.window = Some(r);
+                on_disk.window_max = max;
+                on_disk.save();
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(debug_assertions)]
+        self.shot_frame(&ctx);
 
         // 창 닫기 요청: 저장 안 된 문서가 있으면 확인
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
@@ -1384,30 +1649,45 @@ impl eframe::App for App {
             self.table_enc = self.cfg.view.encoding;
         }
 
+        // 다른 프로그램이 바꾼 파일 찾기 (2초마다)
+        if self.last_disk_check.elapsed() >= std::time::Duration::from_secs(2) {
+            self.last_disk_check = std::time::Instant::now();
+            self.check_disk(None);
+        }
+        self.disk_prompt_ui(&ctx);
+
         // 쓰지 않는 파일 핸들은 닫아 둔다(다른 프로그램이 파일을 바꾸거나 지울 수 있게)
         if self.tools.job.is_none() {
             for d in &mut self.docs {
                 d.buf.source.release_idle(std::time::Duration::from_secs(3));
             }
             if !self.docs.is_empty() {
-                ctx.request_repaint_after(std::time::Duration::from_secs(4));
+                ctx.request_repaint_after(std::time::Duration::from_secs(2));
             }
         }
 
+        crate::theme::set_screen(ctx.content_rect());
+        crate::theme::sync_titlebar(self.cfg.dark);
         let modal_open = self.pending.is_some() || self.message.is_some() || self.filter_note.is_some();
         if !modal_open && self.tools.prompt.is_none() && !self.tools.opts.is_open() {
             self.tool_window_keys(&ctx);
-            self.shortcuts(&ctx);
+            // 글 입력 칸(템플릿 편집기, 찾기 칸 등)에서는 Ctrl+Z/A/S 같은 키를 그 칸에 맡긴다
+            if !ctx.text_edit_focused() {
+                self.shortcuts(&ctx);
+            }
             self.tools_shortcuts(&ctx);
         }
         self.run_job(&ctx);
         self.poll_open_requests(&ctx);
 
-        egui::Panel::top("menu").show(ui, |ui| {
+        // 메뉴·툴바·탭 줄은 편집 영역과 같은 바탕의 한 덩어리로 (구분선은 탭 줄 아래 한 줄만)
+        let top_fill = crate::theme::tokens(ui.visuals().dark_mode).canvas;
+        let top_frame = |m: egui::Margin| egui::Frame::new().fill(top_fill).inner_margin(m);
+        egui::Panel::top("menu").frame(top_frame(egui::Margin::symmetric(6, 2))).show_separator_line(false).show(ui, |ui| {
             self.menu_bar(ui);
         });
         if self.cfg.show_std_toolbar || self.cfg.show_fmt_toolbar {
-            egui::Panel::top("toolbars").show(ui, |ui| {
+            egui::Panel::top("toolbars").frame(top_frame(egui::Margin::symmetric(4, 3))).show_separator_line(false).show(ui, |ui| {
                 if self.cfg.show_std_toolbar {
                     self.standard_toolbar(ui);
                 }
@@ -1417,20 +1697,18 @@ impl eframe::App for App {
             });
         }
         if !self.docs.is_empty() {
-            egui::Panel::top("tabs").show(ui, |ui| self.tabs(ui));
+            egui::Panel::top("tabs").frame(top_frame(egui::Margin::ZERO)).show_separator_line(false).show(ui, |ui| self.tabs(ui));
         }
         if self.docs.get(self.active).is_some_and(|d| d.buf.source.sector_size().is_some()) {
             egui::Panel::top("sector_bar").show(ui, |ui| self.sector_toolbar(ui));
         }
         let mut tool_rects: Vec<(Option<toolwin::ToolWin>, egui::Rect)> = Vec::new();
         egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                self.status_bar(ui);
-                self.job_status(ui);
-            });
+            ui.horizontal(|ui| self.status_bar(ui));
         });
         let shown = [
             (toolwin::ToolWin::Sections, self.tools.dev.show_sections && self.has_sections()),
+            (toolwin::ToolWin::Structure, self.tools.structure.show && !self.docs.is_empty()),
             (toolwin::ToolWin::Results, self.tools.show_results),
             (toolwin::ToolWin::Inspector, self.tools.show_inspector && !self.docs.is_empty()),
         ];
@@ -1480,6 +1758,7 @@ impl eframe::App for App {
                 ViewAction::Cut => self.run_menu_cmd(MenuCmd::Cut, &ctx),
                 ViewAction::Paste(s) => self.paste(Some(s), false),
                 ViewAction::ContextMenu(c) => self.run_menu_cmd(c, &ctx),
+                ViewAction::Zoom(size) => self.set_font_size(size),
             }
         }
 
@@ -1489,6 +1768,7 @@ impl eframe::App for App {
         self.device_dialogs(&ctx);
         self.options_dialog(&ctx);
         self.toolbar_customize_dialog(&ctx);
+        self.template_editor(&ctx);
         if self.quit_now {
             self.allow_exit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1498,4 +1778,18 @@ impl eframe::App for App {
 
 fn clipboard_seq() -> u32 {
     unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+/// The message for a failed save. A full disk gets a word on what to do; the edits are always kept.
+fn save_error(name: &str, e: &std::io::Error) -> String {
+    const ERROR_HANDLE_DISK_FULL: i32 = 39;
+    const ERROR_DISK_FULL: i32 = 112;
+    let mut m = if name.is_empty() { tf!("저장하지 못했습니다.\n\n{e}", "Could not save.\n\n{e}") } else { tf!("저장하지 못했습니다.\n{name}\n\n{e}", "Could not save.\n{name}\n\n{e}") };
+    if matches!(e.raw_os_error(), Some(ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL)) {
+        m += t!(
+            "\n\n편집 내용은 그대로 남아 있습니다. 공간을 비운 뒤 다시 저장하거나, 다른 드라이브에 다른 이름으로 저장하세요.",
+            "\n\nThe disk is full. Your edits are still here: free some space and save again, or use Save as to store the file on another drive."
+        );
+    }
+    m
 }

@@ -86,7 +86,7 @@ impl App {
             let title = format!("{}{}", d.title, if d.is_modified() { " *" } else { "" });
             ui.painter().with_clip_rect(header.shrink2(Vec2::new(22.0, 0.0))).text(header.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(13.0), fg);
             let xr = Rect::from_center_size(header.right_center() - Vec2::new(11.0, 0.0), Vec2::splat(16.0));
-            let xresp = ui.interact(xr, ui.id().with(("tile_close", d.uid)), Sense::click());
+            let xresp = ui.interact(xr, ui.scope_id().with(("tile_close", d.uid)), Sense::click());
             ui.painter().text(xr.center(), Align2::CENTER_CENTER, "×", FontId::proportional(14.0), if xresp.hovered() { vis.strong_text_color() } else { fg });
             if xresp.clicked() {
                 close = Some(i);
@@ -133,7 +133,7 @@ impl App {
             let pos = area.min + Vec2::splat(6.0 + step * (i % 8) as f32);
             let mut open = true;
             let mut w = egui::Window::new(title)
-                .id(egui::Id::new(("docwin", uid)))
+                .id(egui::Id::unique(("docwin", uid)))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)

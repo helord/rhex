@@ -14,6 +14,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - Phase 3 – import/export, copy as code, printing, file split/concatenate/shred: done
 - Phase 4 – disk editor, disk images, disk cloning, RAM (process memory) editor: done (disk writes verified on a temporary VHD)
 - Phase 5 – English UI, options dialog, filtered-text handling, remaining editor behaviors: done
+- Beyond HxD – structure view with built-in templates (PE, ELF, PNG, BMP, WAV, ZIP): done
 
 ## A. Core hex editor
 
@@ -22,7 +23,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - [x] Shares files safely with other programs  (opened with read/write/delete sharing, handle released on save and after a few seconds idle)
 - [x] Overwrite / insert mode (Insert key)
 - [x] Nibble-wise hex input, character input in the text column
-- [x] Unlimited undo / redo (Ctrl+Z / Ctrl+Shift+Z)
+- [x] Unlimited undo / redo (Ctrl+Z / Ctrl+Shift+Z), also across saves (HxD clears its history on save)  (previous versions kept as hidden `.rhex-undo-…` files beside the file until the tab closes, at most 2 GB per document)
 - [x] Modified bytes highlighted
 - [x] Alternating hex column colors (configurable in Options → Format)
 - [x] Ghost caret in the inactive column
@@ -42,6 +43,8 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - [x] Open main memory / RAM (Ctrl+Shift+M)
 - [x] Save (Ctrl+S), Save as, Save all
 - [x] Save selection only
+- [x] Safe saving: changed bytes written in place when the length is the same; otherwise a temporary file swapped in with ReplaceFile (creation time, attributes, permissions and hard links kept). A failed or interrupted save never loses the original or the edits; backups and new output files (export, split, join, disk image) are written under a temporary name first
+- [x] Notices changes to the open file by other programs (reload, or keep your edits)
 - [x] Close (Ctrl+F4), Close all
 - [x] Import: Intel Hex, Motorola S-Record, extended Tektronix (gaps become undefined sections)
 - [x] Export (see F)
@@ -126,7 +129,7 @@ Legend: `[x]` done · `[~]` done differently or partly (reason given) · `[ ]` n
 - [x] Sector toolbar: first / previous / next / last sector, jump to sector, sector count
 - [x] Sector size setting for disk images
 - [x] Volume size covers the whole volume, not just the file system
-- [~] Disk clone / restore (disk ↔ disk, disk ↔ image file)  (disk ↔ image verified; disk → disk uses the same code but is untested)
+- [x] Disk clone / restore (disk ↔ disk, disk ↔ image file)  (verified on two VHDs and disk ↔ image)
 
 ## J. RAM editor (process memory)
 
@@ -150,7 +153,7 @@ Protected processes (PPL) and anti-cheat protected games are out of scope: no ke
 - [x] General: notifications (disk write access, file size change, filtered text warnings), theme, language
 - [x] Safety: open disks read-only by default, make .bak backup files
 - [x] Explorer context menu integration: "Open with rhex" and "Open with rhex (read-only)" (per user, no admin rights needed)
-- [x] Misc: first editor window maximized or cascaded, single instance (files open in the running rhex) or multiple instances, settings in %APPDATA% or portable rhex.ini next to rhex.exe
+- [x] Misc: main window position, size and maximized state remembered (always brought back on screen), first editor window maximized or cascaded, single instance (files open in the running rhex) or multiple instances, settings in %APPDATA% or portable rhex.ini next to rhex.exe
 - [x] Formatting: per-element colors (offset, data, odd columns, selection, modified data) for light and dark themes, bold / italic / underline for modified data, any installed fixed-width font, live preview
 - [x] View settings: bytes per row, fit to window, byte grouping, character set, offset base, hex letter case
 - [x] Data inspector settings: choose, reorder and rename the shown data types
@@ -163,6 +166,11 @@ Protected processes (PPL) and anti-cheat protected games are out of scope: no ke
 - [~] Elevation when needed  ("Restart as administrator" button; you confirm the UAC prompt)
 - [x] Open files from the command line (`--readonly` opens them read-only)
 - [x] Multiple languages: English and Korean (follows the Windows UI language, switch in View → Language)
-- [ ] Installer / portable package
-- [ ] Update check
+- [~] Portable package: one `.exe` in a zip, settings optionally next to it (`rhex.ini`)  (no installer: rhex needs nothing installed)
+- [~] Update check  (left out on purpose: rhex never connects to the network; new versions are on the GitHub Releases page)
 - [x] About dialog
+
+## N. Beyond HxD
+
+- [x] Structure view: automatic format detection and field tree for PE (EXE/DLL/SYS, imports, exports), ELF, PNG (CRC check), BMP, WAV, ZIP; click to select, double-click to edit numbers
+- [x] User-defined templates: C-like struct language (structs, enums, arrays sized by fields, byte order, absolute offsets), template editor with Apply / Save, automatic use by extension or magic bytes

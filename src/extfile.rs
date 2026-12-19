@@ -70,10 +70,6 @@ impl ExtWriter {
         Ok(())
     }
 
-    pub fn len(&self) -> u64 {
-        self.len
-    }
-
     pub fn finish(mut self) -> io::Result<ExtFile> {
         let mut file = self.file.take().unwrap();
         file.flush()?;

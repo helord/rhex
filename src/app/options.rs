@@ -59,10 +59,6 @@ impl OptionsUi {
     pub fn is_open(&self) -> bool {
         self.draft.is_some()
     }
-    pub fn close(&mut self) {
-        self.draft = None;
-        self.rename = None;
-    }
 }
 
 fn color_row(ui: &mut Ui, label: &str, c: &mut Color32) {
@@ -91,17 +87,11 @@ impl App {
         let mut ok = false;
         let mut cancel = false;
         let o = &mut self.tools.opts;
-        let modal = egui::Modal::new(egui::Id::new("options_dialog")).show(ctx, |ui| {
+        let modal = crate::theme::modal(ctx, "options_dialog").show(ctx, |ui| {
             ui.set_width(620.0);
-            ui.heading(t!("설정", "Options"));
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut o.tab, Tab::General, t!("일반", "General"));
-                ui.selectable_value(&mut o.tab, Tab::Format, t!("형식", "Format"));
-                ui.selectable_value(&mut o.tab, Tab::View, t!("보기", "View"));
-                ui.selectable_value(&mut o.tab, Tab::Inspector, t!("데이터 변환기", "Data inspector"));
-                ui.selectable_value(&mut o.tab, Tab::Export, t!("내보내기", "Export"));
-            });
-            ui.separator();
+            crate::theme::modal_title(ui, t!("설정", "Options"));
+            crate::theme::segmented(ui, &mut o.tab, &[(Tab::General, t!("일반", "General")), (Tab::Format, t!("형식", "Format")), (Tab::View, t!("보기", "View")), (Tab::Inspector, t!("데이터 변환기", "Data inspector")), (Tab::Export, t!("내보내기", "Export"))]);
+            ui.add_space(8.0);
             egui::ScrollArea::vertical().max_height(440.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.set_min_height(400.0);
                 match o.tab {
@@ -112,15 +102,9 @@ impl App {
                     Tab::Export => export_tab(ui, &mut d),
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add(Button::new(t!("확인", "OK")).min_size(Vec2::new(80.0, 0.0))).clicked() {
-                    ok = true;
-                }
-                if ui.add(Button::new(t!("취소", "Cancel")).min_size(Vec2::new(80.0, 0.0))).clicked() {
-                    cancel = true;
-                }
-            });
+            let (o2, c2) = crate::theme::ok_cancel(ui, t!("확인", "OK"));
+            ok |= o2;
+            cancel |= c2;
         });
         if modal.should_close() && !was_renaming {
             cancel = true;
@@ -139,7 +123,7 @@ impl App {
             crate::setup_fonts(ctx, &new.font_name);
         }
         if new.dark != self.cfg.dark {
-            ctx.set_visuals(if new.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+            super::apply_theme(ctx, new.dark);
         }
         self.cfg = new;
         self.cfg.apply_lang();
@@ -277,17 +261,26 @@ fn format_tab(ui: &mut Ui, d: &mut Config, o: &mut OptionsUi) {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(t!("글꼴", "Font")).strong());
         let fonts = o.fonts.get_or_insert_with(crate::options::monospace_fonts);
-        let cur = if d.font_name.is_empty() { "Consolas".to_owned() } else { d.font_name.clone() };
+        let cur = if d.font_name.is_empty() { crate::default_editor_font().to_owned() } else { d.font_name.clone() };
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("opt_font").width(220.0).selected_text(&cur).height(300.0).show_ui(ui, |ui| {
                 for f in fonts.iter() {
                     if ui.selectable_label(cur == f.family, &f.family).clicked() {
-                        d.font_name = if f.family == "Consolas" { String::new() } else { f.family.clone() };
+                        d.font_name = if f.family == crate::default_editor_font() { String::new() } else { f.family.clone() };
                     }
                 }
             });
             ui.label(t!("크기", "Size"));
             ui.add(egui::DragValue::new(&mut d.view.font_size).range(8.0..=40.0).speed(0.2));
+        });
+        ui.horizontal(|ui| {
+            ui.label(t!("줄 간격", "Line spacing"));
+            for (k, ko, en) in crate::hexview::LINE_SPACINGS {
+                let label = if crate::i18n::is_ko() { ko } else { en };
+                if ui.radio((d.view.line_spacing - k).abs() < 0.01, label).clicked() {
+                    d.view.line_spacing = k;
+                }
+            }
         });
         ui.label(RichText::new(t!("고정폭 글꼴만 표시합니다. 글꼴은 확인을 누르면 바뀝니다.", "Only fixed-width fonts are listed. The font changes when you press OK.")).weak());
     });

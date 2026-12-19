@@ -15,6 +15,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 pub struct OpenRequest {
     pub files: Vec<PathBuf>,
     pub readonly: bool,
+    /// `--new-instance`: never hand the files to a running rhex (used by "Restart as administrator")
+    pub new_instance: bool,
 }
 
 impl OpenRequest {
@@ -24,6 +26,7 @@ impl OpenRequest {
         for a in args {
             match a.to_str() {
                 Some("--readonly" | "/readonly" | "-r") => r.readonly = true,
+                Some("--new-instance") => r.new_instance = true,
                 _ => r.files.push(PathBuf::from(a)),
             }
         }
@@ -42,7 +45,7 @@ impl OpenRequest {
     fn decode(s: &str) -> Self {
         let mut lines = s.lines();
         let readonly = lines.next() == Some("R");
-        OpenRequest { files: lines.filter(|l| !l.is_empty()).map(PathBuf::from).collect(), readonly }
+        OpenRequest { files: lines.filter(|l| !l.is_empty()).map(PathBuf::from).collect(), readonly, new_instance: false }
     }
 }
 
@@ -83,11 +86,18 @@ pub fn listen(tx: Sender<OpenRequest>, notify: impl Fn() + Send + 'static) {
     let name: Vec<u16> = pipe_name().encode_utf16().chain(std::iter::once(0)).collect();
     std::thread::spawn(move || {
         let mut first = true;
+        let mut tries = 0;
         loop {
             let flags = PIPE_ACCESS_INBOUND | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
             let h = unsafe { CreateNamedPipeW(name.as_ptr(), flags, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 0, 64 * 1024, 0, std::ptr::null()) };
             if h == INVALID_HANDLE_VALUE {
-                // 다른 rhex가 이미 듣고 있다(여러 개 실행 허용 중)
+                // 다른 rhex가 이미 듣고 있다. "관리자 권한으로 다시 시작"이면 이전 창이 곧 닫히므로 몇 초 기다려 본다.
+                // 그래도 안 되면 이 창은 듣지 않는다(여러 개 실행 허용 중이던 경우 등).
+                if first && tries < 50 {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
                 return;
             }
             first = false;
@@ -131,5 +141,7 @@ mod tests {
         assert!(r.readonly);
         assert_eq!(r.files.len(), 2);
         assert_eq!(OpenRequest::decode(&r.encode()), r);
+        let n = OpenRequest::from_args(["--new-instance", "z.bin"].iter().map(std::ffi::OsString::from));
+        assert!(n.new_instance && !n.readonly && n.files.len() == 1);
     }
 }

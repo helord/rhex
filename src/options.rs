@@ -23,16 +23,16 @@ pub struct Palette {
 
 impl Palette {
     pub fn light() -> Self {
-        let blue = Color32::from_rgb(0, 0, 191);
+        use crate::theme::LIGHT as t;
         Self {
-            offset_fg: blue,
-            offset_bg: Color32::WHITE,
-            data_fg: Color32::BLACK,
-            data_bg: Color32::WHITE,
-            odd_fg: blue,
-            sel_fg: Color32::WHITE,
-            sel_bg: Color32::from_rgb(0, 120, 215),
-            mod_fg: Color32::from_rgb(255, 0, 0),
+            offset_fg: Color32::from_rgb(0x6B, 0x72, 0x7C),
+            offset_bg: t.canvas,
+            data_fg: t.text,
+            data_bg: t.canvas,
+            odd_fg: t.text,
+            sel_fg: Color32::from_rgb(0x0B, 0x24, 0x52),
+            sel_bg: Color32::from_rgb(0xC9, 0xDC, 0xFB),
+            mod_fg: Color32::from_rgb(0xD1, 0x24, 0x2F),
             mod_bg: Color32::TRANSPARENT,
             mod_bold: false,
             mod_italic: false,
@@ -41,15 +41,16 @@ impl Palette {
     }
 
     pub fn dark() -> Self {
+        use crate::theme::DARK as t;
         Self {
-            offset_fg: Color32::from_rgb(150, 150, 150),
-            offset_bg: Color32::from_rgb(30, 30, 30),
-            data_fg: Color32::from_rgb(220, 220, 220),
-            data_bg: Color32::from_rgb(30, 30, 30),
-            odd_fg: Color32::from_rgb(120, 170, 255),
+            offset_fg: Color32::from_rgb(0x6F, 0x75, 0x7D),
+            offset_bg: t.canvas,
+            data_fg: Color32::from_rgb(0xD6, 0xD8, 0xDB),
+            data_bg: t.canvas,
+            odd_fg: Color32::from_rgb(0xD6, 0xD8, 0xDB),
             sel_fg: Color32::WHITE,
-            sel_bg: Color32::from_rgb(38, 79, 120),
-            mod_fg: Color32::from_rgb(255, 90, 90),
+            sel_bg: Color32::from_rgb(0x2A, 0x4A, 0x7A),
+            mod_fg: Color32::from_rgb(0xFF, 0x7B, 0x72),
             mod_bg: Color32::TRANSPARENT,
             mod_bold: false,
             mod_italic: false,
@@ -57,6 +58,22 @@ impl Palette {
         }
     }
 
+    /// Defaults of earlier versions: a saved palette equal to one of these was never customised,
+    /// so it is replaced by the current default.
+    pub fn upgrade(self, dark: bool) -> Self {
+        let rgb = Color32::from_rgb;
+        let old = if dark {
+            [rgb(150, 150, 150), rgb(30, 30, 30), rgb(220, 220, 220), rgb(30, 30, 30), rgb(120, 170, 255), Color32::WHITE, rgb(38, 79, 120), rgb(255, 90, 90), Color32::TRANSPARENT]
+        } else {
+            let blue = rgb(0, 0, 191);
+            [blue, Color32::WHITE, Color32::BLACK, Color32::WHITE, blue, Color32::WHITE, rgb(0, 120, 215), rgb(255, 0, 0), Color32::TRANSPARENT]
+        };
+        if self.colors() == old && !self.mod_bold && !self.mod_italic && !self.mod_underline {
+            if dark { Self::dark() } else { Self::light() }
+        } else {
+            self
+        }
+    }
     fn colors(&self) -> [Color32; 9] {
         [self.offset_fg, self.offset_bg, self.data_fg, self.data_bg, self.odd_fg, self.sel_fg, self.sel_bg, self.mod_fg, self.mod_bg]
     }

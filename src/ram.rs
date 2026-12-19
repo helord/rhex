@@ -143,9 +143,6 @@ pub fn enable_debug_privilege() -> bool {
 
 pub struct RamSource {
     h: HANDLE,
-    pub pid: u32,
-    pub name: String,
-    pub bits: u8,
     len: u64,
     regions: Vec<Region>,
     ranges: Vec<(u64, u64)>,
@@ -163,7 +160,7 @@ impl Drop for RamSource {
 }
 
 impl RamSource {
-    pub fn open(pid: u32, name: &str) -> io::Result<Self> {
+    pub fn open(pid: u32) -> io::Result<Self> {
         let full = PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION;
         let mut writable = true;
         let mut h = unsafe { OpenProcess(full, 0, pid) };
@@ -184,7 +181,7 @@ impl RamSource {
             unsafe { GetSystemInfo(&mut si) };
             (si.lpMaximumApplicationAddress as u64 + 1).next_multiple_of(0x10000)
         };
-        let mut s = Self { h, pid, name: name.to_string(), bits: if wow { 32 } else { 64 }, len, regions: Vec::new(), ranges: Vec::new(), writable, bad: HashSet::new() };
+        let mut s = Self { h, len, regions: Vec::new(), ranges: Vec::new(), writable, bad: HashSet::new() };
         s.refresh();
         Ok(s)
     }
@@ -371,7 +368,7 @@ mod tests {
         }
         let addr = data.as_ptr() as u64;
         let pid = std::process::id();
-        let mut src = RamSource::open(pid, "self").unwrap();
+        let mut src = RamSource::open(pid).unwrap();
         assert!(src.len() > addr);
         let mut buf = vec![0u8; 100];
         src.read_at(addr + 50, &mut buf).unwrap();
@@ -388,5 +385,46 @@ mod tests {
         assert_eq!(&data[10..14], b"RHEX");
         assert!(src.regions().iter().any(|r| r.module.to_lowercase().ends_with(".exe")));
         assert!(processes().iter().any(|p| p.pid == pid));
+    }
+
+    /// 다른 프로세스 메모리: 이 시험이 띄운 ping.exe에 쓰고 되돌린 뒤 끈다.
+    /// 관리자 권한으로 돌리면 디버그 권한 경로도 함께 확인한다. (`--ignored`로만 실행)
+    #[test]
+    #[ignore]
+    fn read_write_other_process() {
+        let admin = crate::disk::is_admin();
+        if admin {
+            assert!(enable_debug_privilege(), "디버그 권한을 켤 수 없음");
+        }
+        let mut child = std::process::Command::new("ping.exe").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().expect("ping 실행 실패");
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let result = std::panic::catch_unwind(|| {
+            let mut src = RamSource::open(child.id()).unwrap();
+            assert!(src.writable(), "쓰기 권한으로 열리지 않음");
+            assert!(src.regions().iter().any(|r| r.module.to_lowercase().ends_with("ping.exe")), "모듈 이름 없음");
+            // 개인 RW 영역 하나에 써 보고 원래 값으로 되돌린다
+            let r = src
+                .regions()
+                .iter()
+                .find(|r| r.readable() && r.kind == MEM_PRIVATE && r.protect & 0xFF == PAGE_READWRITE && r.size >= 0x1000)
+                .cloned()
+                .expect("쓸 수 있는 영역 없음");
+            let at = r.base + 0x100;
+            let mut orig = [0u8; 8];
+            src.read_at(at, &mut orig).unwrap();
+            src.write_at(at, b"RHEXTEST").unwrap();
+            let mut got = [0u8; 8];
+            src.read_at(at, &mut got).unwrap();
+            assert_eq!(&got, b"RHEXTEST");
+            src.write_at(at, &orig).unwrap();
+            src.read_at(at, &mut got).unwrap();
+            assert_eq!(got, orig);
+            println!("다른 프로세스 읽기/쓰기 OK (관리자: {admin}, 주소 {at:#x})");
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
     }
 }

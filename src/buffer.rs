@@ -16,7 +16,77 @@ pub enum Kind {
     Undef,
     /// 큰 클립보드 데이터의 임시 파일(ext[i])
     Ext(u32),
+    /// 저장하기 전의 원본 바이트(olds[g]; 저장을 넘어 되돌릴 때 쓴다)
+    Old(u32),
 }
+
+/// What `Kind::Old(g)` pieces read: the data as it was before save number `g`.
+pub enum OldData {
+    /// The previous source as a whole (saved under another name, or the replaced file kept on save)
+    Whole(Box<dyn DataSource>),
+    /// Saved in place: the bytes that were overwritten (offset, length, position in `data`).
+    /// Everything else reads like the next generation (or the current source).
+    Patches { runs: Vec<(u64, u64, u64)>, data: PatchData },
+}
+
+pub enum PatchData {
+    Mem(Vec<u8>),
+    File(ExtFile),
+}
+
+impl PatchData {
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            PatchData::Mem(v) => {
+                buf.copy_from_slice(&v[at as usize..at as usize + buf.len()]);
+                Ok(())
+            }
+            PatchData::File(f) => f.read_at(at, buf),
+        }
+    }
+}
+
+/// The editing state of one stretch between saves.
+struct Layer {
+    pieces: Vec<Piece>,
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+    saved_id: u64,
+    base_id: u64,
+    /// Saved while redo was pending: the states after this one (what `later` held then)
+    later: Vec<Layer>,
+}
+
+fn relabel(ps: &mut [Piece], g: u32) {
+    for p in ps.iter_mut().filter(|p| p.kind == Kind::Orig) {
+        p.kind = Kind::Old(g);
+    }
+}
+
+fn relabel_changes(cs: &mut [Change], g: u32) {
+    for c in cs {
+        relabel(&mut c.old, g);
+        relabel(&mut c.new, g);
+    }
+}
+
+/// Relabels the source's bytes as old data `g`, and marks the layer as not what the file holds.
+fn relabel_layer(l: &mut Layer, g: u32) {
+    l.saved_id = u64::MAX;
+    relabel(&mut l.pieces, g);
+    relabel_changes(&mut l.undo, g);
+    relabel_changes(&mut l.redo, g);
+    for x in &mut l.later {
+        relabel_layer(x, g);
+    }
+}
+
+fn has_redo(ls: &[Layer]) -> bool {
+    ls.iter().any(|l| !l.redo.is_empty() || has_redo(&l.later))
+}
+
+/// Saves that changed the file and still keep their undo history (each keeps old bytes around).
+const MAX_SAVES: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Piece {
@@ -52,8 +122,16 @@ pub struct PieceTable {
     redo: Vec<Change>,
     next_id: u64,
     saved_id: u64,
+    /// Version of the state with nothing to undo in this layer
+    base_id: u64,
     group: u64,
     grouping: bool,
+    /// Data before each save, read by `Kind::Old` pieces
+    olds: Vec<OldData>,
+    /// States before saves (latest last): undo continues into them past a save
+    earlier: Vec<Layer>,
+    /// States after saves that were undone past (for redo)
+    later: Vec<Layer>,
 }
 
 impl PieceTable {
@@ -70,8 +148,12 @@ impl PieceTable {
             redo: Vec::new(),
             next_id: 1,
             saved_id: 0,
+            base_id: 0,
             group: 0,
             grouping: false,
+            olds: Vec::new(),
+            earlier: Vec::new(),
+            later: Vec::new(),
         };
         t.reset_to_source();
         t
@@ -89,14 +171,213 @@ impl PieceTable {
         }
         self.undo.clear();
         self.redo.clear();
-        self.saved_id = 0;
+        self.olds.clear();
+        self.earlier.clear();
+        self.later.clear();
+        self.base_id = self.fresh_id();
+        self.saved_id = self.base_id;
         self.rebuild_starts(0);
+    }
+
+    /// Another program changed the file: keep the current edits on top of the new data, but drop
+    /// the undo history, whose steps describe the old data.
+    pub fn forget_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.earlier.clear();
+        self.later.clear();
+        self.base_id = self.fresh_id();
+        self.saved_id = u64::MAX; // the file holds something else than these edits
+    }
+
+    fn fresh_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Reads, from the source, the bytes that an in-place save of `runs` is about to overwrite.
+    pub fn snapshot(&mut self, runs: &[(u64, u64)]) -> io::Result<OldData> {
+        let total: u64 = runs.iter().map(|r| r.1).sum();
+        let mut out = Vec::with_capacity(runs.len());
+        let mut mem = Vec::new();
+        let mut file = if total > 8 << 20 { Some(crate::extfile::ExtWriter::create()?) } else { None };
+        let mut at = 0u64;
+        let mut chunk = Vec::new();
+        for &(off, len) in runs {
+            out.push((off, len, at));
+            let mut pos = off;
+            while pos < off + len {
+                let n = (off + len - pos).min(1 << 20) as usize;
+                chunk.clear();
+                chunk.resize(n, 0);
+                let got = self.source.read_at(pos, &mut chunk)?;
+                chunk[got..].fill(0);
+                match file.as_mut() {
+                    Some(w) => w.write(&chunk)?,
+                    None => mem.extend_from_slice(&chunk),
+                }
+                pos += n as u64;
+            }
+            at += len;
+        }
+        let data = match file {
+            Some(w) => PatchData::File(w.finish()?),
+            None => PatchData::Mem(mem),
+        };
+        Ok(OldData::Patches { runs: out, data })
+    }
+
+    /// Records a save: the current data is now the saved file. `old` is the data as it was
+    /// before (see `snapshot`); `new_source` replaces the source when the file was rewritten.
+    /// The undo history stays: undoing past this point reads the old bytes from `old`.
+    pub fn commit_save(&mut self, old: OldData, new_source: Option<Box<dyn DataSource>>) {
+        if self.olds.len() >= MAX_SAVES {
+            if let Some(s) = new_source {
+                self.source = s;
+            }
+            self.reset_to_source();
+            return;
+        }
+        // Old(g) reads the source as it was before this save. A save that wrote nothing needs
+        // no entry: the label then reads the source, or the next save's entry, which is the same.
+        let empty = matches!(&old, OldData::Patches { runs, .. } if runs.is_empty()) && new_source.is_none();
+        let g = self.olds.len() as u32;
+        if !empty {
+            self.olds.push(old);
+        }
+        for l in &mut self.earlier {
+            l.saved_id = u64::MAX; // older saved states are not what the file holds now
+        }
+        // Undo and redo both stay. With neither, the current state holds the same data as where
+        // the layer below stands, and needs no layer of its own: that position is now the saved one.
+        if !self.undo.is_empty() || !self.redo.is_empty() || has_redo(&self.later) {
+            relabel(&mut self.pieces, g);
+            relabel_changes(&mut self.undo, g);
+            relabel_changes(&mut self.redo, g);
+            for l in &mut self.later {
+                relabel_layer(l, g);
+            }
+            let saved_id = self.state_id();
+            self.earlier.push(Layer {
+                pieces: std::mem::take(&mut self.pieces),
+                undo: std::mem::take(&mut self.undo),
+                redo: std::mem::take(&mut self.redo),
+                saved_id,
+                base_id: self.base_id,
+                later: std::mem::take(&mut self.later),
+            });
+        } else {
+            self.later.clear();
+            if let Some(l) = self.earlier.last_mut() {
+                l.saved_id = l.undo.last().map(|c| c.id).unwrap_or(l.base_id);
+            }
+        }
+        if let Some(s) = new_source {
+            self.source = s;
+        }
+        if self.earlier.is_empty() {
+            // Nothing refers to old data any more
+            self.olds.clear();
+            self.add.clear();
+            self.ext.clear();
+            self.base_add = 0;
+        }
+        let n = self.source.len();
+        self.pieces.clear();
+        if n > 0 {
+            self.pieces.push(Piece { kind: Kind::Orig, start: 0, len: n });
+        }
+        self.base_id = self.fresh_id();
+        self.saved_id = self.base_id;
+        self.rebuild_starts(0);
+    }
+
+    /// Makes `layer` current; the current state goes to `later` (undo) or `earlier` (redo).
+    fn swap_layer(&mut self, layer: Layer, keep_current_in_later: bool) {
+        let cur = Layer {
+            pieces: std::mem::replace(&mut self.pieces, layer.pieces),
+            undo: std::mem::replace(&mut self.undo, layer.undo),
+            redo: std::mem::replace(&mut self.redo, layer.redo),
+            saved_id: std::mem::replace(&mut self.saved_id, layer.saved_id),
+            base_id: std::mem::replace(&mut self.base_id, layer.base_id),
+            later: Vec::new(),
+        };
+        if keep_current_in_later {
+            self.later.push(cur);
+        } else {
+            self.earlier.push(cur);
+        }
+        self.rebuild_starts(0);
+    }
+
+    /// Makes the layer saved with redo pending current again. The current state is only that save
+    /// point (nothing of its own, or the redo would have been dropped), so it is let go.
+    fn reenter_saved(&mut self) {
+        let l = self.earlier.pop().unwrap();
+        self.pieces = l.pieces;
+        self.undo = l.undo;
+        self.redo = l.redo;
+        self.saved_id = l.saved_id;
+        self.base_id = l.base_id;
+        self.later = l.later;
+        self.rebuild_starts(0);
+    }
+
+    /// True when the layer below was saved with redo pending (see `reenter_saved`).
+    fn below_has_redo(&self) -> bool {
+        self.undo.is_empty() && self.earlier.last().is_some_and(|l| !l.redo.is_empty() || !l.later.is_empty())
+    }
+
+    /// A new edit: everything that could be redone is gone, also past a save.
+    fn drop_redo(&mut self) {
+        self.redo.clear();
+        self.later.clear();
+        if let Some(l) = self.earlier.last_mut() {
+            l.redo.clear();
+            l.later.clear();
+        }
+    }
+
+    /// Reads `buf.len()` bytes of the data before save `g`.
+    fn read_old(&mut self, g: usize, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        if g >= self.olds.len() {
+            let got = self.source.read_at(off, buf)?;
+            buf[got..].fill(0);
+            return Ok(());
+        }
+        if let OldData::Whole(s) = &mut self.olds[g] {
+            let got = s.read_at(off, buf)?;
+            buf[got..].fill(0);
+            return Ok(());
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = off + done as u64;
+            let rest = buf.len() - done;
+            let OldData::Patches { runs, data } = &self.olds[g] else { unreachable!() };
+            let i = runs.partition_point(|r| r.0 + r.1 <= pos);
+            match runs.get(i) {
+                Some(&(ro, rl, at)) if ro <= pos => {
+                    let n = ((ro + rl - pos) as usize).min(rest);
+                    data.read_at(at + (pos - ro), &mut buf[done..done + n])?;
+                    done += n;
+                }
+                next => {
+                    let n = next.map(|r| (r.0 - pos) as usize).unwrap_or(rest).min(rest);
+                    self.read_old(g + 1, pos, &mut buf[done..done + n])?;
+                    done += n;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> u64 {
         self.len
     }
 
+    #[cfg(test)]
     pub fn pieces(&self) -> &[Piece] {
         &self.pieces
     }
@@ -107,23 +388,25 @@ impl PieceTable {
     }
 
     fn state_id(&self) -> u64 {
-        self.undo.last().map(|c| c.id).unwrap_or(0)
+        self.undo.last().map(|c| c.id).unwrap_or(self.base_id)
     }
 
     pub fn is_modified(&self) -> bool {
         self.state_id() != self.saved_id
     }
 
-    pub fn mark_saved(&mut self) {
-        self.saved_id = self.state_id();
+    /// Total size of the earlier files undo reads from (replaced files kept on save, or the
+    /// original after a save under another name).
+    pub fn kept_len(&self) -> u64 {
+        self.olds.iter().map(|o| if let OldData::Whole(s) = o { s.len() } else { 0 }).sum()
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        !self.undo.is_empty() || self.earlier.iter().any(|l| !l.undo.is_empty())
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        !self.redo.is_empty() || has_redo(&self.later) || (self.undo.is_empty() && self.earlier.last().is_some_and(|l| !l.redo.is_empty() || has_redo(&l.later)))
     }
 
     /// 여러 편집을 하나의 되돌리기 단위로 묶기 시작한다.
@@ -161,6 +444,7 @@ impl PieceTable {
     }
 
     /// `offset` 위치의 `del_len`바이트를 길이 `undef_len`의 정의되지 않은 구간으로 바꾼다.
+    #[cfg(test)]
     pub fn replace_with_undefined(&mut self, offset: u64, del_len: u64, undef_len: u64, caret_before: u64, caret_after: u64) {
         let extra = (undef_len > 0).then_some(Piece { kind: Kind::Undef, start: 0, len: undef_len });
         self.replace_impl(offset, del_len, &[], extra, caret_before, caret_after);
@@ -253,7 +537,7 @@ impl PieceTable {
             self.group
         };
         self.undo.push(Change { id, at: a, old, new, caret_before, caret_after, group });
-        self.redo.clear();
+        self.drop_redo();
     }
 
     /// 겹치지 않고 정렬된 여러 범위를 같은 데이터로 한꺼번에 바꾼다(모두 바꾸기).
@@ -289,7 +573,7 @@ impl PieceTable {
         self.next_id += 1;
         self.group += 1;
         self.undo.push(Change { id, at: 0, old, new, caret_before, caret_after, group: self.group });
-        self.redo.clear();
+        self.drop_redo();
     }
 
     /// 논리 범위 [from, to)를 이루는 피스 조각들을 `out`에 붙인다. `idx`는 앞으로만 움직인다.
@@ -319,6 +603,18 @@ impl PieceTable {
 
     /// 되돌리고, 되돌린 뒤의 캐럿 위치를 돌려준다.
     pub fn undo(&mut self) -> Option<u64> {
+        // Past a save: the state before it holds the same data, so step into it and go on there
+        while self.undo.is_empty() {
+            if !self.earlier.iter().any(|l| !l.undo.is_empty()) {
+                return None;
+            }
+            if self.below_has_redo() {
+                self.reenter_saved();
+            } else {
+                let layer = self.earlier.pop().unwrap();
+                self.swap_layer(layer, true);
+            }
+        }
         let group = self.undo.last()?.group;
         let mut caret = None;
         while self.undo.last().is_some_and(|c| c.group == group) {
@@ -331,6 +627,15 @@ impl PieceTable {
     }
 
     pub fn redo(&mut self) -> Option<u64> {
+        while self.redo.is_empty() {
+            if let Some(layer) = self.later.pop() {
+                self.swap_layer(layer, false);
+            } else if self.below_has_redo() {
+                self.reenter_saved();
+            } else {
+                return None;
+            }
+        }
         let group = self.redo.last()?.group;
         let mut caret = None;
         while self.redo.last().is_some_and(|c| c.group == group) {
@@ -338,6 +643,11 @@ impl PieceTable {
             self.apply_forward(&c);
             caret = Some(c.caret_after);
             self.undo.push(c);
+        }
+        // Back at a save: continue in the state after it (same data, reads the saved file)
+        while self.redo.is_empty() && !self.later.is_empty() {
+            let layer = self.later.pop().unwrap();
+            self.swap_layer(layer, false);
         }
         caret
     }
@@ -369,6 +679,7 @@ impl PieceTable {
                 }
                 Kind::Undef => buf[done..done + n].fill(0),
                 Kind::Ext(e) => self.ext[e as usize].read_at(p.start + within, &mut buf[done..done + n])?,
+                Kind::Old(g) => self.read_old(g as usize, p.start + within, &mut buf[done..done + n])?,
             }
             done += n;
             i += 1;
@@ -399,7 +710,7 @@ impl PieceTable {
                 Kind::Add => p.start + p.len > self.base_add,
                 Kind::Ext(_) => true,
                 // 원본 바이트라도 위치가 밀렸으면 "변경됨"이 아니다(HxD도 내용 기준이 아닌 편집 기준).
-                Kind::Orig | Kind::Undef => false,
+                Kind::Orig | Kind::Undef | Kind::Old(_) => false,
             };
             if changed {
                 let from = s.max(offset);
@@ -419,7 +730,7 @@ impl PieceTable {
                 .pieces
                 .iter()
                 .zip(&self.starts)
-                .all(|(p, &s)| matches!(p.kind, Kind::Add | Kind::Ext(_)) || (p.kind == Kind::Orig && p.start == s))
+                .all(|(p, &s)| matches!(p.kind, Kind::Add | Kind::Ext(_) | Kind::Old(_)) || (p.kind == Kind::Orig && p.start == s))
     }
 
     /// `offset`부터 `out.len()`바이트 중 원본에서 읽을 수 없는 바이트(`??`로 표시).
@@ -436,7 +747,12 @@ impl PieceTable {
                 let from = s.max(offset);
                 let to = (s + p.len).min(end);
                 let slice = &mut out[(from - offset) as usize..(to - offset) as usize];
-                self.source.unreadable(p.start + (from - s), slice);
+                let src_at = p.start + (from - s);
+                self.source.unreadable(src_at, slice);
+                // Past the end of the source (the file got smaller outside rhex): no data there
+                let src_len = self.source.len();
+                let gone_from = src_len.saturating_sub(src_at).min(slice.len() as u64) as usize;
+                slice[gone_from..].fill(true);
             }
             i += 1;
         }
@@ -459,9 +775,15 @@ impl PieceTable {
         Some(r[i - 1].1.min(pos))
     }
 
-    /// 정의되지 않은 구간이 하나라도 있는지.
-    pub fn has_undefined(&self) -> bool {
-        self.pieces.iter().any(|p| p.kind == Kind::Undef)
+    /// 읽을 수 있는 구간 (시작, 끝). `before`면 `pos` 바로 앞 바이트가 든 구간, 아니면 `pos`가 든 구간.
+    /// 구간 정보가 없는 소스는 전체 (0, len).
+    pub fn data_span(&self, pos: u64, before: bool) -> (u64, u64) {
+        let Some(r) = self.source.data_ranges() else { return (0, self.len) };
+        let i = if before { r.partition_point(|x| x.0 < pos).checked_sub(1) } else { Some(r.partition_point(|x| x.1 <= pos)) };
+        match i.and_then(|i| r.get(i)) {
+            Some(&(a, b)) => (a, b.min(self.len)),
+            None => (pos, pos),
+        }
     }
 
     /// `offset`부터 `out.len()`바이트 중 정의되지 않은 바이트 표시.
@@ -534,7 +856,8 @@ impl PieceTable {
     pub fn changed_runs(&self) -> Vec<(u64, u64)> {
         let mut out: Vec<(u64, u64)> = Vec::new();
         for (p, &s) in self.pieces.iter().zip(&self.starts) {
-            if matches!(p.kind, Kind::Add | Kind::Ext(_)) {
+            // Old bytes (after undoing past a save) are not in the file any more either
+            if matches!(p.kind, Kind::Add | Kind::Ext(_) | Kind::Old(_)) {
                 match out.last_mut() {
                     Some(l) if l.0 + l.1 == s => l.1 += p.len,
                     _ => out.push((s, p.len)),
@@ -559,6 +882,263 @@ mod tests {
             let n = buf.len().min(self.0.len().saturating_sub(o));
             buf[..n].copy_from_slice(&self.0[o..o + n]);
             Ok(n)
+        }
+    }
+
+    /// A source whose bytes the test can change, like a file being saved.
+    struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl DataSource for Shared {
+        fn len(&self) -> u64 {
+            self.0.lock().unwrap().len() as u64
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            let v = self.0.lock().unwrap();
+            let o = (offset as usize).min(v.len());
+            let n = buf.len().min(v.len() - o);
+            buf[..n].copy_from_slice(&v[o..o + n]);
+            Ok(n)
+        }
+    }
+
+    /// Undo and redo go on across saves (in place and rewritten), and the data at every step
+    /// matches what it was, even though the file under the table changed.
+    #[test]
+    fn undo_redo_across_saves() {
+        let orig: Vec<u8> = (0..300u32).map(|i| (i * 13) as u8).collect();
+        let file = std::sync::Arc::new(std::sync::Mutex::new(orig.clone()));
+        let mut t = PieceTable::new(Box::new(Shared(file.clone())));
+        let mut seed = 777u64;
+        let mut rnd = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m.max(1)
+        };
+        let mut model = orig.clone();
+        let mut history = vec![model.clone()];
+        for phase in 0..8 {
+            let in_place = phase % 2 == 0;
+            for _ in 0..40 {
+                let len = model.len() as u64;
+                let off = rnd(len);
+                if in_place {
+                    let n = rnd(4).min(len - off).max(1);
+                    let data: Vec<u8> = (0..n).map(|_| rnd(256) as u8).collect();
+                    t.replace(off, n, &data, 0, 0);
+                    model.splice(off as usize..(off + n) as usize, data);
+                } else {
+                    let del = rnd(4).min(len - off);
+                    let ins: Vec<u8> = (0..rnd(4)).map(|_| rnd(256) as u8).collect();
+                    if del == 0 && ins.is_empty() {
+                        continue;
+                    }
+                    t.replace(off, del, &ins, 0, 0);
+                    model.splice(off as usize..(off + del) as usize, ins);
+                }
+                history.push(model.clone());
+            }
+            assert_eq!(all(&mut t), model);
+            // Save
+            if t.is_in_place() {
+                let runs = t.changed_runs();
+                let old = t.snapshot(&runs).unwrap();
+                {
+                    let mut f = file.lock().unwrap();
+                    for &(o, l) in &runs {
+                        f[o as usize..(o + l) as usize].copy_from_slice(&model[o as usize..(o + l) as usize]);
+                    }
+                }
+                t.commit_save(old, None);
+            } else {
+                let prev = std::mem::replace(&mut *file.lock().unwrap(), model.clone());
+                t.commit_save(OldData::Whole(Box::new(Mem(prev))), Some(Box::new(Shared(file.clone()))));
+            }
+            assert!(!t.is_modified());
+            assert_eq!(all(&mut t), model);
+        }
+        // A few edits after the last save, then all the way back
+        t.replace(5, 2, b"xyz", 0, 0);
+        model.splice(5..7, b"xyz".iter().copied());
+        history.push(model.clone());
+        let mut steps = history.len() - 1;
+        let mut back = history.clone();
+        while t.can_undo() {
+            t.undo();
+            back.pop();
+            steps -= 1;
+            assert_eq!(&all(&mut t), back.last().unwrap(), "undo step {steps}");
+        }
+        assert_eq!(steps, 0);
+        assert_eq!(all(&mut t), orig);
+        assert!(t.is_modified(), "the original is not what the file holds now");
+        // And all the way forward again
+        let mut i = 0;
+        while t.can_redo() {
+            t.redo();
+            i += 1;
+            assert_eq!(all(&mut t), history[i], "redo step {i}");
+        }
+        assert_eq!(i, history.len() - 1);
+        assert!(t.is_modified());
+        t.undo();
+        assert!(!t.is_modified(), "back at the last save");
+        // An edit after undoing past a save drops the redo beyond it
+        for _ in 0..50 {
+            t.undo();
+        }
+        t.replace(0, 1, b"Q", 0, 0);
+        assert!(!t.can_redo());
+        let mut cur = all(&mut t);
+        assert_eq!(cur[0], b'Q');
+        t.undo();
+        cur = all(&mut t);
+        assert_eq!(cur, history[history.len() - 2 - 50]);
+    }
+
+    /// Saving keeps redo too: undo some steps (past an earlier save), save, then redo forward
+    /// again and undo back, and every step still has the right data.
+    #[test]
+    fn save_keeps_redo() {
+        let file = std::sync::Arc::new(std::sync::Mutex::new(b"abcdefgh".to_vec()));
+        let mut t = PieceTable::new(Box::new(Shared(file.clone())));
+        let save = |t: &mut PieceTable| {
+            let now = all(t);
+            if t.is_in_place() {
+                let runs = t.changed_runs();
+                let old = t.snapshot(&runs).unwrap();
+                *file.lock().unwrap() = now;
+                t.commit_save(old, None);
+            } else {
+                let prev = std::mem::replace(&mut *file.lock().unwrap(), now);
+                t.commit_save(OldData::Whole(Box::new(Mem(prev))), Some(Box::new(Shared(file.clone()))));
+            }
+        };
+        let mut states = vec![all(&mut t)];
+        t.replace(0, 1, b"X", 0, 0);
+        states.push(all(&mut t));
+        save(&mut t);
+        t.replace(2, 0, b"YY", 0, 0);
+        states.push(all(&mut t));
+        t.replace(7, 1, b"", 0, 0);
+        states.push(all(&mut t));
+        save(&mut t);
+        // Back to the very start (past both saves), and save there
+        for i in (0..3).rev() {
+            t.undo();
+            assert_eq!(all(&mut t), states[i]);
+        }
+        assert!(!t.can_undo());
+        save(&mut t);
+        assert_eq!(*file.lock().unwrap(), states[0]);
+        assert!(!t.is_modified());
+        assert!(t.can_redo(), "redo survives the save");
+        for i in 1..4 {
+            t.redo();
+            assert_eq!(all(&mut t), states[i], "redo {i}");
+            assert!(t.is_modified());
+        }
+        assert!(!t.can_redo());
+        for i in (0..3).rev() {
+            t.undo();
+            assert_eq!(all(&mut t), states[i], "undo {i}");
+        }
+        assert!(!t.is_modified(), "back at what the file holds");
+        // Half way, save, and a new edit drops the redo
+        t.redo();
+        save(&mut t);
+        assert!(t.can_redo());
+        t.replace(0, 0, b"Z", 0, 0);
+        assert!(!t.can_redo());
+        t.undo();
+        assert_eq!(all(&mut t), states[1]);
+        assert!(!t.is_modified());
+        t.undo();
+        assert_eq!(all(&mut t), states[0]);
+    }
+
+    /// Random edits, undos, redos and saves (in place and rewritten) against a simple model:
+    /// a list of states and a position in it. After every step the data, can_undo/can_redo and
+    /// the modified flag must match the model.
+    #[test]
+    fn random_history_with_saves_matches_model() {
+        for run in 0..50u64 {
+            let file = std::sync::Arc::new(std::sync::Mutex::new((0..64u32).map(|i| i as u8).collect::<Vec<u8>>()));
+            let mut t = PieceTable::new(Box::new(Shared(file.clone())));
+            let mut seed = 0x1234_5678 ^ (run * 0x9E37_79B9);
+            let mut rnd = move |m: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % m.max(1)
+            };
+            let mut states = vec![file.lock().unwrap().clone()];
+            let mut pos = 0usize;
+            let mut saved = 0usize;
+            let mut log: Vec<String> = Vec::new();
+            for step in 0..600 {
+                match rnd(10) {
+                    0..=4 => {
+                        let cur = states[pos].clone();
+                        let len = cur.len() as u64;
+                        let off = rnd(len + 1);
+                        let (del, ins): (u64, Vec<u8>) = if rnd(2) == 0 && off < len {
+                            let n = (rnd(3) + 1).min(len - off);
+                            (n, (0..n).map(|_| rnd(256) as u8).collect())
+                        } else {
+                            (rnd(3).min(len - off), (0..rnd(3)).map(|_| rnd(256) as u8).collect())
+                        };
+                        if del == 0 && ins.is_empty() {
+                            continue;
+                        }
+                        t.replace(off, del, &ins, 0, 0);
+                        let mut next = cur;
+                        next.splice(off as usize..(off + del) as usize, ins);
+                        states.truncate(pos + 1);
+                        states.push(next);
+                        pos += 1;
+                        log.push(format!("edit->{pos}"));
+                        if saved > pos - 1 && saved >= states.len() - 1 {
+                            saved = usize::MAX; // the saved state was in the dropped redo
+                        }
+                    }
+                    5 | 6 => {
+                        if pos > 0 {
+                            assert!(t.can_undo(), "run {run} step {step}");
+                            t.undo();
+                            pos -= 1;
+                            log.push(format!("undo->{pos}"));
+                        } else {
+                            assert!(!t.can_undo(), "run {run} step {step}");
+                        }
+                    }
+                    7 | 8 => {
+                        if pos + 1 < states.len() {
+                            assert!(t.can_redo(), "run {run} step {step}");
+                            t.redo();
+                            pos += 1;
+                            log.push(format!("redo->{pos}"));
+                        } else {
+                            assert!(!t.can_redo(), "run {run} step {step}");
+                        }
+                    }
+                    _ => {
+                        let now = states[pos].clone();
+                        if t.is_in_place() {
+                            let runs = t.changed_runs();
+                            let old = t.snapshot(&runs).unwrap();
+                            *file.lock().unwrap() = now;
+                            t.commit_save(old, None);
+                        } else {
+                            let prev = std::mem::replace(&mut *file.lock().unwrap(), now);
+                            t.commit_save(OldData::Whole(Box::new(Mem(prev))), Some(Box::new(Shared(file.clone()))));
+                        }
+                        saved = pos;
+                        log.push(format!("SAVE@{pos} inplace={}", t.earlier.len()));
+                    }
+                }
+                assert_eq!(all(&mut t), states[pos], "run {run} step {step}");
+                assert_eq!(t.is_modified(), saved != pos, "run {run} step {step}: modified flag; saved={saved} log={:?}", &log[log.len().saturating_sub(40)..]);
+            }
         }
     }
 

@@ -43,6 +43,9 @@ impl OffsetBase {
     }
 }
 
+/// 줄 간격 선택지: (배율, 한국어, 영어)
+pub const LINE_SPACINGS: [(f32, &str, &str); 3] = [(1.4, "좁게", "Compact"), (1.7, "보통", "Normal"), (2.0, "넓게", "Relaxed")];
+
 #[derive(Clone, Debug)]
 pub struct ViewSettings {
     pub bytes_per_row: usize,
@@ -53,6 +56,8 @@ pub struct ViewSettings {
     pub encoding: Encoding,
     pub upper_hex: bool,
     pub font_size: f32,
+    /// 줄 높이 = 글꼴 크기 × 이 값 (좁게 1.4 / 보통 1.7 / 넓게 2.0)
+    pub line_spacing: f32,
 }
 
 impl Default for ViewSettings {
@@ -66,6 +71,7 @@ impl Default for ViewSettings {
             encoding: Encoding::Ansi,
             upper_hex: true,
             font_size: 14.0,
+            line_spacing: 1.7,
         }
     }
 }
@@ -77,6 +83,8 @@ pub enum ViewAction {
     Cut,
     Paste(String),
     ContextMenu(MenuCmd),
+    /// Ctrl+휠: 글꼴 크기를 이 값으로
+    Zoom(f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,13 +113,33 @@ struct Colors {
     sel_text: Color32,
     header: Color32,
     caret: Color32,
+    /// Zero bytes and unprintable characters: the same hue as the data, faded toward the background
+    dim: Color32,
+    /// Band behind the caret's row; header label of the caret's column
+    row_bg: Color32,
+    accent: Color32,
+    /// Printable ASCII letters (`A`, `z`, `7`, `#`): text hidden in binary data stands out
+    ascii: Color32,
+    /// Hairlines between the columns
+    rule: Color32,
     mod_bold: bool,
     mod_italic: bool,
     mod_underline: bool,
 }
 
-fn colors(p: &Palette) -> Colors {
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+fn colors(p: &Palette, dark: bool) -> Colors {
+    let t = crate::theme::tokens(dark);
     Colors {
+        dim: mix(p.data_fg, p.data_bg, if dark { 0.58 } else { 0.62 }),
+        row_bg: mix(p.data_bg, p.data_fg, if dark { 0.06 } else { 0.045 }),
+        accent: t.accent,
+        ascii: mix(t.accent, p.data_fg, if dark { 0.12 } else { 0.08 }),
+        rule: mix(p.data_bg, p.data_fg, if dark { 0.13 } else { 0.12 }),
         bg: p.data_bg,
         text: p.data_fg,
         alt: p.odd_fg,
@@ -225,15 +253,29 @@ impl RowMap {
     }
 }
 
+/// An extra space every 8 bytes makes long rows easier to read ("00 11 22 33 44 55 66 77  88 ...").
+/// Only when the groups are smaller than 8 bytes and fit evenly into 8.
+fn has_split(bpr: usize, group: usize) -> bool {
+    bpr > 8 && group < 8 && 8 % group == 0
+}
+
 impl Layout {
+    /// Characters before byte `i` in the hex column.
+    fn hex_chars_before(&self, i: usize) -> usize {
+        2 * i + i / self.group + if has_split(self.bpr, self.group) { i / 8 } else { 0 }
+    }
     fn hex_byte_x(&self, i: usize) -> f32 {
-        self.hex_x.unwrap() + (2 * i + i / self.group) as f32 * self.cw
+        self.hex_x.unwrap() + self.hex_chars_before(i) as f32 * self.cw
+    }
+    /// Space after byte `i` up to the next byte (0 inside a group).
+    fn hex_gap_after(&self, i: usize) -> f32 {
+        if i + 1 >= self.bpr { 0.0 } else { self.hex_byte_x(i + 1) - self.hex_byte_x(i) - 2.0 * self.cw }
     }
     fn text_byte_x(&self, i: usize) -> f32 {
         self.text_x.unwrap() + i as f32 * self.cw
     }
     fn hex_width_chars(bpr: usize, group: usize) -> usize {
-        2 * bpr + bpr.div_ceil(group) - 1
+        2 * bpr + bpr.div_ceil(group) - 1 + if has_split(bpr, group) { (bpr - 1) / 8 } else { 0 }
     }
 }
 
@@ -271,10 +313,11 @@ fn fit_bpr(width: f32, cw: f32, off_chars: usize, group: usize, mode: DisplayMod
 
 pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette, table: &CharTable, focused: bool) -> Vec<ViewAction> {
     let mut actions = Vec::new();
-    let c = colors(pal);
+    let c = colors(pal, ui.visuals().dark_mode);
     let font = FontId::monospace(view.font_size);
     let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
-    let rh = (view.font_size * 1.35).round();
+    // 줄 높이 = 글자 크기 × 줄 간격 (글자는 줄 가운데)
+    let rh = (view.font_size * view.line_spacing.clamp(1.2, 2.5)).round();
 
     let full = ui.available_rect_before_wrap();
     let sb_w = 16.0;
@@ -338,8 +381,28 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette,
         if dx != 0.0 {
             doc.scroll_x = (doc.scroll_x - dx).clamp(0.0, max_scroll_x);
         }
-        let dy = ui.input(|i| i.smooth_scroll_delta.y);
-        if dy != 0.0 {
+        // Ctrl+휠: 확대·축소 (egui는 Ctrl을 누른 휠을 zoom_delta로 준다). 한 칸에 1포인트씩.
+        let zoom = ui.input(|i| i.zoom_delta());
+        if zoom != 1.0 {
+            let id = egui::Id::unique("hex_zoom_acc");
+            let mut acc: f32 = ui.data(|d| d.get_temp(id).unwrap_or(0.0)) + zoom.ln();
+            let mut size = view.font_size;
+            const STEP: f32 = 0.2;
+            while acc >= STEP {
+                size += 1.0;
+                acc -= STEP;
+            }
+            while acc <= -STEP {
+                size -= 1.0;
+                acc += STEP;
+            }
+            ui.data_mut(|d| d.insert_temp(id, acc));
+            let size = size.round().clamp(8.0, 40.0);
+            if size != view.font_size {
+                actions.push(ViewAction::Zoom(size));
+            }
+        }
+        let dy = ui.input(|i| i.smooth_scroll_delta.y);        if dy != 0.0 {
             doc.scroll_accum -= dy / rh;
             let whole = doc.scroll_accum.trunc();
             doc.scroll_accum -= whole;
@@ -488,17 +551,11 @@ fn hit_test(lay: &Layout, top_row: u64, pos: Pos2, len: u64) -> Option<(u64, Col
             return Some(((row_start + i as u64).min(len), Column::Text, 0));
         }
     }
-    if let Some(hx) = lay.hex_x {
-        let c = ((pos.x - hx) / lay.cw).floor().max(0.0) as usize;
-        let gw = 2 * lay.group + 1;
-        let g = c / gw;
-        let r = c % gw;
-        let (i, nib) = if r >= 2 * lay.group {
-            (g * lay.group + lay.group - 1, 1)
-        } else {
-            (g * lay.group + r / 2, (r % 2) as u8)
-        };
-        let (i, nib) = if i >= lay.bpr { (lay.bpr - 1, 1) } else { (i, nib) };
+    if lay.hex_x.is_some() {
+        // the byte whose cell (two digits plus the gap after it) contains the pointer
+        let i = (0..lay.bpr).find(|&i| pos.x < lay.hex_byte_x(i) + 2.0 * lay.cw + lay.hex_gap_after(i)).unwrap_or(lay.bpr - 1);
+        let x = lay.hex_byte_x(i);
+        let nib = if pos.x >= x + lay.cw || i == lay.bpr - 1 && pos.x >= x + 2.0 * lay.cw { 1 } else { 0 };
         let off = row_start + i as u64;
         return Some(if off >= len { (len, Column::Hex, 0) } else { (off, Column::Hex, nib) });
     }
@@ -678,15 +735,38 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
     let left = lay.left;
     let cw = lay.cw;
     let bpr = lay.bpr;
+    let header_bottom = area.min.y + lay.rh + 2.0;
+    // 글자를 줄 가운데에, 캐럿 칸은 글자 높이에 맞춰 (줄 전체보다 조금 작게)
+    let ty = ((lay.rh - ui.fonts_mut(|f| f.row_height(font))) / 2.0).round().max(0.0);
+    let inset = (ty - 2.0).max(0.0);
+    let cell = |x: f32, y: f32, w: f32| Rect::from_min_size(Pos2::new(x, y + inset), Vec2::new(w, lay.rh - 2.0 * inset));
     if c.offset_bg != c.bg {
         let off_right = left + (lay.off_digits + 1) as f32 * cw;
         painter.rect_filled(Rect::from_min_max(area.min, Pos2::new(off_right, area.max.y)), CornerRadius::ZERO, c.offset_bg);
-        painter.rect_filled(Rect::from_min_max(area.min, Pos2::new(area.max.x, area.min.y + lay.rh + 2.0)), CornerRadius::ZERO, c.offset_bg);
+        painter.rect_filled(Rect::from_min_max(area.min, Pos2::new(area.max.x, header_bottom)), CornerRadius::ZERO, c.offset_bg);
+    }
+
+    // 캐럿이 있는 행과 열 (행은 옅은 띠, 열은 머리글 숫자를 강조색으로)
+    let caret_vrow = lay.map.vis(doc.caret / bpr as u64);
+    let caret_col = (doc.caret % bpr as u64) as usize;
+    if caret_vrow >= doc.top_row && caret_vrow <= doc.top_row + lay.rows_visible {
+        let y = lay.data_top + (caret_vrow - doc.top_row) as f32 * lay.rh;
+        painter.rect_filled(Rect::from_min_max(Pos2::new(area.min.x, y), Pos2::new(area.max.x, y + lay.rh)), CornerRadius::ZERO, c.row_bg);
+    }
+
+    // 열 사이 가는 선: 오프셋 | 16진 | 텍스트
+    let rule = Stroke::new(1.0, c.rule);
+    let rule_x = |x: f32| (x - cw).round() + 0.5;
+    if let Some(hx) = lay.hex_x {
+        painter.vline(rule_x(hx), area.y_range(), rule);
+    }
+    if let Some(tx) = lay.text_x {
+        painter.vline(rule_x(tx), area.y_range(), rule);
     }
 
     // 머리글
-    let hy = area.min.y + 2.0;
-    painter.text(Pos2::new(left, hy), egui::Align2::LEFT_TOP, format!("Offset({})", view.offset_base.suffix()), font.clone(), c.header);
+    let hy = area.min.y + 1.0 + ty;
+    // 주소 열 머리글은 비워 둔다 (진법은 상태 표시줄에 있다)
     if lay.hex_x.is_some() {
         for i in 0..bpr {
             let label = match view.offset_base {
@@ -696,20 +776,27 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                 OffsetBase::Dec => format!("{:02}", i % 100),
                 OffsetBase::Oct => format!("{:02o}", i % 64),
             };
-            painter.text(Pos2::new(lay.hex_byte_x(i), hy), egui::Align2::LEFT_TOP, label, font.clone(), c.header);
+            let col = if i == caret_col { c.accent } else { c.header };
+            painter.text(Pos2::new(lay.hex_byte_x(i), hy), egui::Align2::LEFT_TOP, label, font.clone(), col);
         }
     }
     if lay.text_x.is_some() {
-        painter.text(Pos2::new(lay.text_byte_x(0), hy), egui::Align2::LEFT_TOP, "Decoded text", font.clone(), c.header);
+        // 텍스트 열 머리글: 칸마다 열 번호 한 자리 (0123456789ABCDEF)
+        for i in 0..bpr {
+            let digit = std::char::from_digit((i % 16) as u32, 16).unwrap_or('0');
+            let digit = if view.upper_hex { digit.to_ascii_uppercase() } else { digit };
+            let col = if i == caret_col { c.accent } else { c.header };
+            painter.text(Pos2::new(lay.text_byte_x(i), hy), egui::Align2::LEFT_TOP, digit.to_string(), font.clone(), col);
+        }
     }
-    painter.hline(area.x_range(), area.min.y + lay.rh + 2.0, Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color));
+    painter.hline(area.x_range(), header_bottom, rule);
 
     // 데이터
     let mut data = vec![0u8; bpr];
     let mut modified = vec![false; bpr];
     let mut undef = vec![false; bpr];
     let mut unread = vec![false; bpr];
-    let undef_bg = if ui.visuals().dark_mode { Color32::from_gray(48) } else { Color32::from_gray(225) };
+    let undef_bg = crate::theme::tokens(ui.visuals().dark_mode).faint;
     let sel = doc.selection();
     let len = doc.len();
 
@@ -734,7 +821,7 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                     view.offset_base.format(e - 1, lay.off_digits),
                     e - s
                 );
-                painter.text(Pos2::new(left, y), egui::Align2::LEFT_TOP, label, font.clone(), c.header);
+                painter.text(Pos2::new(left, y + ty), egui::Align2::LEFT_TOP, label, font.clone(), c.header);
                 continue;
             }
         };
@@ -744,7 +831,8 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
         doc.buf.undefined_mask(row_off, &mut undef);
         unread.fill(false);
         doc.buf.unreadable_mask(row_off, &mut unread);
-        painter.text(Pos2::new(left, y), egui::Align2::LEFT_TOP, view.offset_base.format(row_off, lay.off_digits), font.clone(), c.offset);
+        let off_col = if vrow == caret_vrow { c.text } else { c.offset };
+        painter.text(Pos2::new(left, y + ty), egui::Align2::LEFT_TOP, view.offset_base.format(row_off, lay.off_digits), font.clone(), off_col);
         for i in 0..bpr {
             let idx = i;
             let off = row_off + i as u64;
@@ -757,6 +845,10 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                 c.sel_text
             } else if modified[idx] {
                 c.modified
+            } else if b == 0 {
+                c.dim
+            } else if (0x21..=0x7E).contains(&b) {
+                c.ascii
             } else if (i / lay.group) % 2 == 1 {
                 c.alt
             } else {
@@ -775,7 +867,7 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                 if selected {
                     // 다음 바이트도 선택되어 있고 그룹 경계면 사이 공백까지 칠한다.
                     let next_sel = i + 1 < bpr && sel.is_some_and(|(_, e)| off + 1 < e);
-                    let gap = if next_sel && (i + 1) % lay.group == 0 { cw } else { 0.0 };
+                    let gap = if next_sel { lay.hex_gap_after(i) } else { 0.0 };
                     painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(2.0 * cw + gap, lay.rh)), CornerRadius::ZERO, c.sel_bg);
                 }
                 let s = if unread[idx] { "??".to_string() } else if view.upper_hex { format!("{b:02X}") } else { format!("{b:02x}") };
@@ -784,9 +876,9 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                         if c.mod_bg != Color32::TRANSPARENT {
                             painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(2.0 * cw, lay.rh)), CornerRadius::ZERO, c.mod_bg);
                         }
-                        styled_text(&painter, Pos2::new(x, y), s, font, fg, c, 2.0 * cw, lay.rh);
+                        styled_text(&painter, Pos2::new(x, y + ty), s, font, fg, c, 2.0 * cw, lay.rh - 2.0 * ty + 1.0);
                     } else {
-                        painter.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, s, font.clone(), fg);
+                        painter.text(Pos2::new(x, y + ty), egui::Align2::LEFT_TOP, s, font.clone(), fg);
                     }
                 }
             }
@@ -795,16 +887,18 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                 if selected {
                     painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(cw, lay.rh)), CornerRadius::ZERO, c.sel_bg);
                 }
-                let fg = if selected { c.sel_text } else if modified[idx] { c.modified } else { c.text };
+                let ch = if unread[idx] { '?' } else { table.display(b) };
+                // 표시할 수 없는 바이트는 '.'으로 나오므로 진짜 '.'과 구별되게 흐리게
+                let unprintable = ch == '.' && b != b'.';
+                let fg = if selected { c.sel_text } else if modified[idx] { c.modified } else if unprintable { c.dim } else if (0x21..=0x7E).contains(&b) { c.ascii } else { c.text };
                 if !undef[idx] {
-                    let ch = if unread[idx] { '?' } else { table.display(b) };
                     if modified[idx] && !selected {
                         if c.mod_bg != Color32::TRANSPARENT {
                             painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(cw, lay.rh)), CornerRadius::ZERO, c.mod_bg);
                         }
-                        styled_text(&painter, Pos2::new(x, y), ch.to_string(), font, fg, c, cw, lay.rh);
+                        styled_text(&painter, Pos2::new(x, y + ty), ch.to_string(), font, fg, c, cw, lay.rh - 2.0 * ty + 1.0);
                     } else {
-                        painter.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, ch.to_string(), font.clone(), fg);
+                        painter.text(Pos2::new(x, y + ty), egui::Align2::LEFT_TOP, ch.to_string(), font.clone(), fg);
                     }
                 }
             }
@@ -824,14 +918,14 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                 let nx = x + doc.nibble as f32 * cw;
                 if blink_on {
                     if doc.insert_mode {
-                        painter.rect_filled(Rect::from_min_size(Pos2::new(nx, y), Vec2::new(2.0, lay.rh)), CornerRadius::ZERO, c.caret);
+                        painter.rect_filled(cell(nx, y, 2.0), CornerRadius::ZERO, c.caret);
                     } else {
-                        painter.rect_stroke(Rect::from_min_size(Pos2::new(nx, y), Vec2::new(cw, lay.rh)), CornerRadius::ZERO, caret_stroke, StrokeKind::Inside);
-                        painter.hline(nx..=nx + cw, y + lay.rh - 1.5, Stroke::new(2.0, c.caret));
+                        painter.rect_stroke(cell(nx, y, cw), CornerRadius::ZERO, caret_stroke, StrokeKind::Inside);
+                        painter.hline(nx..=nx + cw, y + lay.rh - inset - 1.5, Stroke::new(2.0, c.caret));
                     }
                 }
             } else {
-                painter.rect_stroke(Rect::from_min_size(Pos2::new(x, y), Vec2::new(2.0 * cw, lay.rh)), CornerRadius::ZERO, Stroke::new(1.0, c.offset), StrokeKind::Inside);
+                painter.rect_stroke(cell(x, y, 2.0 * cw), CornerRadius::ZERO, Stroke::new(1.0, c.offset), StrokeKind::Inside);
             }
         }
         if lay.text_x.is_some() {
@@ -839,18 +933,54 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
             if doc.column == Column::Text {
                 if blink_on {
                     if doc.insert_mode {
-                        painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(2.0, lay.rh)), CornerRadius::ZERO, c.caret);
+                        painter.rect_filled(cell(x, y, 2.0), CornerRadius::ZERO, c.caret);
                     } else {
-                        painter.rect_stroke(Rect::from_min_size(Pos2::new(x, y), Vec2::new(cw, lay.rh)), CornerRadius::ZERO, caret_stroke, StrokeKind::Inside);
-                        painter.hline(x..=x + cw, y + lay.rh - 1.5, Stroke::new(2.0, c.caret));
+                        painter.rect_stroke(cell(x, y, cw), CornerRadius::ZERO, caret_stroke, StrokeKind::Inside);
+                        painter.hline(x..=x + cw, y + lay.rh - inset - 1.5, Stroke::new(2.0, c.caret));
                     }
                 }
             } else {
-                painter.rect_stroke(Rect::from_min_size(Pos2::new(x, y), Vec2::new(cw, lay.rh)), CornerRadius::ZERO, Stroke::new(1.0, c.offset), StrokeKind::Inside);
+                painter.rect_stroke(cell(x, y, cw), CornerRadius::ZERO, Stroke::new(1.0, c.offset), StrokeKind::Inside);
             }
         }
         if focused {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lay(bpr: usize, group: usize) -> Layout {
+        Layout { left: 0.0, cw: 10.0, rh: 20.0, bpr, group, off_digits: 8, data_top: 20.0, hex_x: Some(100.0), text_x: None, rows_visible: 10, total_rows: 10, map: RowMap::default() }
+    }
+
+    /// Every point of a byte's two digits hits that byte; the gap after it hits its low nibble.
+    #[test]
+    fn hit_test_with_8_byte_gap() {
+        for group in [1, 2, 4, 8, 16] {
+            let l = lay(16, group);
+            let w = Layout::hex_width_chars(16, group);
+            assert_eq!(l.hex_byte_x(15) + 2.0 * l.cw, 100.0 + w as f32 * l.cw, "group {group}");
+            for i in 0..16 {
+                let x = l.hex_byte_x(i);
+                assert_eq!(hit_test(&l, 0, Pos2::new(x + 1.0, 25.0), 1000), Some((i as u64, Column::Hex, 0)), "group {group} byte {i}");
+                assert_eq!(hit_test(&l, 0, Pos2::new(x + 11.0, 25.0), 1000), Some((i as u64, Column::Hex, 1)));
+                if i < 15 {
+                    let gap = l.hex_gap_after(i);
+                    if gap > 0.0 {
+                        assert_eq!(hit_test(&l, 0, Pos2::new(x + 2.0 * l.cw + gap - 1.0, 25.0), 1000), Some((i as u64, Column::Hex, 1)));
+                    }
+                }
+            }
+        }
+        // the gap after byte 7 is one character wider than the others
+        let l = lay(16, 1);
+        assert_eq!(l.hex_gap_after(7), 2.0 * l.cw);
+        assert_eq!(l.hex_gap_after(6), l.cw);
+        // short rows and odd groups: no extra gap
+        assert!(!has_split(8, 1) && !has_split(16, 3) && !has_split(16, 8));
     }
 }

@@ -1,0 +1,29 @@
+# Changelog
+
+## 1.0.0
+
+First release of **rhex**, a free, open-source hex editor, disk editor and RAM editor for Windows written in Rust, covering the full feature set of the classic HxD 2.5 hex editor.
+
+**Hex editor**
+- Files of any size (over 4 GB) open instantly; insert and overwrite mode; nibble editing; bookmarks; MDI tabs with tile / cascade layouts
+- Unlimited undo and redo that survive saving (HxD clears its history on save)
+- Safe saving: changed bytes written in place, or a temporary file swapped in with ReplaceFile; a save that fails (disk full, file locked, removed drive) never loses the original file or your edits
+- Notices when another program changes the open file
+- Find and replace text, hex patterns, integers and floating-point numbers, find all, fast replace all
+- Data inspector with x86 / x86-64 disassembly and HxD-compatible data inspector plugins
+- Structure view for PE, ELF, PNG, BMP, WAV and ZIP files, plus your own templates in a small C-like struct language
+- Checksums (8–64-bit sums, custom sums, CRC-16 / CRC-32 variants) and hashes (MD2, MD4, MD5, SHA-1, SHA-2), byte statistics, file compare
+- Export to Intel HEX, Motorola S-Record, C / C# / Java / Pascal / VB.NET / PureBasic arrays, HTML, RTF, TeX and text; import Intel HEX, S-Record and extended Tektronix
+- File tools: split, concatenate, secure shred
+
+**Disk editor**
+- Physical drives, volumes, USB sticks, SD cards and disk images, opened read-only by default; the Windows system disk can never be written
+- Sector view, disk clone (disk ↔ disk ↔ image)
+
+**RAM editor**
+- Edit the memory of running 32- and 64-bit processes, with memory map and section list
+
+**Everything else**
+- English and Korean user interface, light and dark theme, configurable colors and fonts
+- Explorer context menu, single instance, portable mode, printing
+- One portable `.exe`, no runtime, no installer, no network access

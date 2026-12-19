@@ -25,11 +25,11 @@ pub enum DiskKind {
 impl DiskKind {
     pub fn label(self) -> &'static str {
         match self {
-            DiskKind::Logical => t!("논리 디스크", "Logical disks"),
+            DiskKind::Logical => t!("논리 디스크", "Logical disk"),
             DiskKind::Removable => t!("이동식 디스크", "Removable disk"),
             DiskKind::Floppy => t!("플로피 디스크", "Floppy disk"),
             DiskKind::Optical => t!("광 디스크", "Optical disk"),
-            DiskKind::Physical => t!("물리 디스크", "Physical disks"),
+            DiskKind::Physical => t!("물리 디스크", "Physical disk"),
         }
     }
 }
@@ -42,7 +42,6 @@ pub struct DiskInfo {
     pub name: String,
     pub kind: DiskKind,
     pub size: Option<u64>,
-    pub sector: u32,
     /// 하드웨어 ID (제조사 제품명)
     pub hw: String,
     pub fs: String,
@@ -165,12 +164,9 @@ pub fn list() -> Vec<DiskInfo> {
         let lab = if has_vol { String::from_utf16_lossy(&label[..label.iter().position(|&c| c == 0).unwrap_or(0)]) } else { String::new() };
         let fs = if has_vol { String::from_utf16_lossy(&fsname[..fsname.iter().position(|&c| c == 0).unwrap_or(0)]) } else { String::new() };
         let path = format!("\\\\.\\{letter}");
-        let (mut size, mut sector, mut hw) = (None, 512u32, String::new());
+        let (mut size, mut hw) = (None, String::new());
         if let Ok(h) = open_raw(&path, 0, 0) {
             let h = Handle(h);
-            if let Some((_, s)) = geometry(h.0) {
-                sector = s;
-            }
             size = length_info(h.0);
             hw = hardware_id(h.0);
         }
@@ -183,7 +179,7 @@ pub fn list() -> Vec<DiskInfo> {
             }
         }
         let name = if lab.is_empty() { letter.clone() } else { format!("{letter} {lab}") };
-        out.push(DiskInfo { path, name, kind, size, sector, hw, fs, system: letter == sys_letter });
+        out.push(DiskInfo { path, name, kind, size, hw, fs, system: letter == sys_letter });
     }
     // 물리 디스크
     let mut misses = 0;
@@ -193,8 +189,8 @@ pub fn list() -> Vec<DiskInfo> {
             Ok(h) => {
                 misses = 0;
                 let h = Handle(h);
-                let (size, sector) = geometry(h.0).map(|(s, b)| (Some(s), b)).unwrap_or((None, 512));
-                out.push(DiskInfo { name: tf!("디스크 {i}", "Disk {i}"), path, kind: DiskKind::Physical, size, sector, hw: hardware_id(h.0), fs: String::new(), system: sys_disks.contains(&i) });
+                let size = geometry(h.0).map(|(s, _)| s);
+                out.push(DiskInfo { name: tf!("디스크 {i}", "Disk {i}"), path, kind: DiskKind::Physical, size, hw: hardware_id(h.0), fs: String::new(), system: sys_disks.contains(&i) });
             }
             Err(_) => {
                 misses += 1;
@@ -230,7 +226,6 @@ impl AlignedBuf {
 
 pub struct DiskSource {
     h: HANDLE,
-    pub path: String,
     len: u64,
     sector: u32,
     /// 입출력 단위 (섹터 크기, 파일이면 4096)
@@ -279,7 +274,6 @@ impl DiskSource {
         let system = (is_volume && upper.ends_with(&sys_letter)) || disk_number.is_some_and(|n| sys_disks.contains(&n));
         Ok(Self {
             h,
-            path: path.to_string(),
             len,
             sector,
             unit: if device { sector as u64 } else { ALIGN as u64 },
@@ -294,6 +288,7 @@ impl DiskSource {
         })
     }
 
+    #[cfg(test)]
     pub fn is_system(&self) -> bool {
         self.system
     }
@@ -528,7 +523,8 @@ pub fn is_admin() -> bool {
 /// 같은 프로그램을 관리자 권한으로 다시 실행한다 (UAC 확인 창이 뜬다). 성공하면 true.
 pub fn restart_elevated(args: &[String]) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    let params: String = args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" ");
+    // 지금 창이 닫히기 전에 새 창이 뜨므로, 파일을 지금 창에 넘기지 말고 새로 열게 한다
+    let params: String = std::iter::once("--new-instance").chain(args.iter().map(|a| a.as_str())).map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" ");
     let verb = wide("runas");
     let file = wide(&exe.display().to_string());
     let p = wide(&params);
@@ -540,7 +536,7 @@ pub fn restart_elevated(args: &[String]) -> bool {
 pub struct CloneJob {
     src: DiskSource,
     dst_disk: Option<DiskSource>,
-    dst_file: Option<std::fs::File>,
+    dst_file: Option<crate::outfile::OutFile>,
     pub dst_name: String,
     pos: u64,
     total: u64,
@@ -558,7 +554,7 @@ impl CloneJob {
             d.begin_write()?;
             (Some(d), None)
         } else {
-            (None, Some(std::fs::File::create(dst_path)?))
+            (None, Some(crate::outfile::OutFile::create(std::path::Path::new(dst_path))?))
         };
         Ok(Self { src, dst_disk, dst_file, dst_name: dst_path.to_string(), pos: 0, total })
     }
@@ -587,8 +583,8 @@ impl CloneJob {
             used += got as u64;
         }
         if self.pos >= self.total {
-            if let Some(f) = &mut self.dst_file {
-                f.sync_all()?;
+            if let Some(f) = self.dst_file.take() {
+                f.commit()?;
             }
             if let Some(d) = &mut self.dst_disk {
                 d.end_write();
@@ -646,6 +642,15 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Where two buffers differ: count, first and last offset (for test failure messages).
+    fn diff_report(got: &[u8], want: &[u8], base: u64) -> String {
+        let bad: Vec<usize> = got.iter().zip(want).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+        match (bad.first(), bad.last()) {
+            (Some(&f), Some(&l)) => format!("{} 바이트 다름, {:#x}..={:#x} (처음: {:02X} 기대 {:02X})", bad.len(), base + f as u64, base + l as u64, got[f], want[f]),
+            _ => "일치".into(),
+        }
+    }
+
     /// 실제 디스크 쓰기 시험. 관리자 권한 + 임시 VHD에서만 돌린다:
     /// RHEX_TEST_DISK=\\.\PhysicalDriveN, RHEX_TEST_VOL=\\.\X: (그 VHD의 볼륨)
     /// 안전장치: 128 MB 이하의 가상 디스크가 아니면 아무것도 쓰지 않고 실패한다.
@@ -699,13 +704,23 @@ mod tests {
         // 1. 물리 디스크: 섹터 경계에 걸친 작은 쓰기 + 1MiB 단위를 넘는 큰 쓰기
         let small = b"RHEX-SECTOR-CROSS";
         let big: Vec<u8> = (0..3_000_000u32).map(|i| (i * 31 % 253) as u8).collect();
+        // Empty FAT32 data area (40..43 MiB): at 2 MiB the write overlapped the FAT and root
+        // directory, which Windows may rewrite when it remounts the volume after unlock
+        let big_at: u64 = 40 << 20;
         {
             let mut d = DiskSource::open(&path, false).unwrap();
             println!("크기 {} 섹터 {}", d.len(), d.sector_size().unwrap());
             d.begin_write().expect("잠금 실패");
             println!("잠근 볼륨 수: {}", d.locks.len());
             d.write_at(0x400 - 7, small).unwrap();
-            d.write_at(2 << 20, &big).unwrap();
+            d.write_at(big_at, &big).unwrap();
+            // Read back while the volumes are still locked: this checks the write itself,
+            // before the file system is mounted again
+            d.invalidate();
+            let mut b = vec![0u8; big.len()];
+            d.read_at(big_at, &mut b).unwrap();
+            assert!(b == big, "잠금 중 큰 쓰기 불일치: {}", diff_report(&b, &big, big_at));
+            println!("   잠금 중 다시 읽기: 일치");
             d.end_write();
         }
         {
@@ -714,8 +729,8 @@ mod tests {
             d.read_at(0x400 - 7, &mut b).unwrap();
             assert_eq!(&b, small);
             let mut b = vec![0u8; big.len()];
-            d.read_at(2 << 20, &mut b).unwrap();
-            assert!(b == big, "큰 쓰기 불일치");
+            d.read_at(big_at, &mut b).unwrap();
+            assert!(b == big, "큰 쓰기 불일치: {}", diff_report(&b, &big, big_at));
         }
         println!("1. 물리 디스크 쓰기 OK");
 
@@ -760,6 +775,33 @@ mod tests {
         drop(d);
         std::fs::remove_file(&img).unwrap();
         println!("4. 복제 왕복 OK");
+
+        // 4b. 디스크 → 디스크 복제 (두 번째 VHD가 있을 때만: RHEX_TEST_DISK2)
+        if let Ok(path2) = std::env::var("RHEX_TEST_DISK2") {
+            let info2 = list().into_iter().find(|d| d.path.eq_ignore_ascii_case(&path2)).expect("목록에 없는 두 번째 디스크");
+            assert_eq!(info2.kind, DiskKind::Physical);
+            assert!(!info2.system, "두 번째 디스크가 시스템 디스크");
+            assert!(info2.size.unwrap_or(u64::MAX) <= 128 << 20, "두 번째 디스크가 128MB보다 큼");
+            assert!(info2.hw.to_lowercase().contains("virtual"), "두 번째 디스크가 가상 디스크가 아님");
+            assert!(!path2.eq_ignore_ascii_case(&path));
+            let mut job = CloneJob::new(&path, &path2).unwrap();
+            while !job.step(64 << 20).unwrap() {}
+            drop(job);
+            let mut a = DiskSource::open(&path, true).unwrap();
+            let mut b = DiskSource::open(&path2, true).unwrap();
+            let n = a.len().min(b.len());
+            let mut off = 0u64;
+            let mut ba = vec![0u8; 4 << 20];
+            let mut bb = vec![0u8; 4 << 20];
+            while off < n {
+                let k = ((n - off) as usize).min(ba.len());
+                a.read_at(off, &mut ba[..k]).unwrap();
+                b.read_at(off, &mut bb[..k]).unwrap();
+                assert!(ba[..k] == bb[..k], "디스크 → 디스크 복제 불일치 (오프셋 {off:#x})");
+                off += k as u64;
+            }
+            println!("4b. 디스크 → 디스크 복제 OK ({n} 바이트 일치)");
+        }
 
         // 5. 시스템 디스크는 쓰기 거부 (아무것도 쓰지 않는다)
         let (_, sys) = system_volume();

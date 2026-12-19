@@ -106,6 +106,13 @@ impl FileSource {
         })
     }
 
+    /// Like `open`, but the file is only opened on the first read: for a file that another
+    /// program (a virus scanner, an indexer) holds for a moment right after it was written.
+    pub fn open_later(path: &Path) -> io::Result<Self> {
+        let len = std::fs::metadata(path)?.len();
+        Ok(Self { path: path.to_path_buf(), len, file: None, writer: None, last_use: std::time::Instant::now(), cache: HashMap::new(), tick: 0, sector: None })
+    }
+
     /// 디스크 이미지: 섹터 단위 탐색 도구 모음이 붙는 파일.
     pub fn open_image(path: &Path, sector: u32) -> io::Result<Self> {
         let mut f = Self::open(path)?;

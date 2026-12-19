@@ -5,7 +5,7 @@ use super::tools::Job;
 use crate::disk::{self, CloneJob, DiskInfo, DiskKind, DiskSource};
 use crate::document::Document;
 use crate::ram::{self, ProcessInfo, RamSource};
-use egui::{Color32, RichText};
+use egui::RichText;
 use std::path::PathBuf;
 
 #[derive(Default)]
@@ -95,11 +95,14 @@ fn admin_hint(ui: &mut egui::Ui) -> bool {
     if disk::is_admin() {
         return false;
     }
-    let mut restart = false;
-    ui.horizontal(|ui| {
-        ui.colored_label(Color32::from_rgb(200, 120, 0), t!("관리자 권한이 아니어서 일부 항목은 열 수 없습니다.", "Not running as administrator, so some items cannot be opened."));
-        restart = ui.button(t!("관리자 권한으로 다시 시작", "Restart as administrator")).clicked();
+    let restart = crate::theme::callout(ui, true, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(t!("관리자 권한이 아니어서 일부 항목은 열 수 없습니다.", "Not running as administrator, so some items cannot be opened."));
+            ui.add(egui::Button::new(t!("관리자 권한으로 다시 시작", "Restart as administrator")).min_size(egui::vec2(0.0, 26.0))).clicked()
+        })
+        .inner
     });
+    ui.add_space(4.0);
     restart
 }
 
@@ -147,18 +150,25 @@ impl App {
         let mut open = true;
         let mut chosen: Option<(DiskInfo, bool)> = None;
         let mut restart = false;
-        egui::Window::new(t!("디스크 열기", "Open disk")).open(&mut open).collapsible(false).default_size([620.0, 380.0]).show(ctx, |ui| {
+        let mut cancel = false;
+        crate::theme::dialog(t!("디스크 열기", "Open disk")).open(&mut open).collapsible(false).default_size([620.0, 380.0]).show(ctx, |ui| {
             restart = admin_hint(ui);
             let d = &mut self.tools.dev.disk;
-            ui.label(t!("삽입된 디스크:", "Available disks:"));
+            crate::theme::label(ui, t!("디스크", "Disks"));
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_min_size(egui::vec2(580.0, 240.0));
+                let right = ui.min_rect().left() + 572.0;
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     egui::Grid::new("disks").num_columns(4).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                         ui.strong(t!("이름", "Name"));
                         ui.strong(t!("종류", "Type"));
                         ui.strong(t!("크기", "Size"));
                         ui.strong(t!("하드웨어 ID · 파일 시스템", "Hardware ID · File system"));
+                        // Widen the last column so the row stripes span the whole list
+                        let gap = right - ui.min_rect().right();
+                        if gap > 0.0 {
+                            ui.allocate_space(egui::vec2(gap, 0.0));
+                        }
                         ui.end_row();
                         let mut last_kind_physical = None;
                         for (i, info) in d.list.iter().enumerate() {
@@ -198,25 +208,32 @@ impl App {
             ui.horizontal(|ui| {
                 if sys_sel {
                     let mut t = true;
-                    ui.add_enabled(false, egui::Checkbox::new(&mut t, t!("읽기전용으로 열기", "Open as read-only")));
-                    ui.colored_label(Color32::from_rgb(200, 120, 0), t!("Windows가 설치된 디스크는 읽기 전용으로만 엽니다.", "The disk Windows is installed on is always opened read-only."));
+                    ui.add_enabled(false, egui::Checkbox::new(&mut t, t!("읽기 전용으로 열기", "Open as read-only")));
+                    ui.colored_label(ui.visuals().warn_fg_color, t!("Windows가 설치된 디스크는 읽기 전용으로만 엽니다.", "The disk Windows is installed on is always opened read-only."));
                 } else {
-                    ui.checkbox(&mut d.readonly, t!("읽기전용으로 열기", "Open as read-only"));
+                    ui.checkbox(&mut d.readonly, t!("읽기 전용으로 열기", "Open as read-only"));
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(d.sel.is_some(), egui::Button::new(t!("확인", "OK"))).clicked() {
+            crate::theme::footer(ui, |ui| {
+                if ui.add_enabled(d.sel.is_some(), crate::theme::primary(ui, t!("열기", "Open"))).clicked() {
                     if let Some(info) = d.sel.and_then(|i| d.list.get(i)) {
                         chosen = Some((info.clone(), d.readonly));
                     }
                 }
-                if ui.button(t!("새로 고침", "Refresh")).clicked() {
-                    d.list = disk::list();
-                    d.sel = None;
+                if ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked() {
+                    cancel = true;
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if ui.add(crate::theme::secondary(t!("새로 고침", "Refresh"))).clicked() {
+                        d.list = disk::list();
+                        d.sel = None;
+                    }
+                });
             });
         });
+        if cancel {
+            open = false;
+        }
         if restart {
             self.restart_as_admin();
         }
@@ -231,19 +248,23 @@ impl App {
     fn write_warn_dialog(&mut self, ctx: &egui::Context) {
         let Some((path, name)) = self.tools.dev.write_warn.clone() else { return };
         let mut answer = None;
-        egui::Modal::new(egui::Id::unique("disk_write_warn")).show(ctx, |ui| {
-            ui.heading(t!("디스크 쓰기 경고", "Disk write warning"));
+        crate::theme::modal(ctx, "disk_write_warn").show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.label(egui::RichText::new(t!("디스크 쓰기 경고", "Disk write warning")).size(16.0).strong());
+            ui.add_space(8.0);
             ui.label(tf!("{name} ({path})을(를) 쓰기 권한으로 엽니다.", "Opening {name} ({path}) with write access."));
-            ui.label(t!("잘못 고치면 데이터가 손상되거나 시스템이 시작되지 않을 수 있습니다.\n저장하기 전에는 디스크에 아무것도 쓰지 않습니다.", "Careless changes can destroy data or make the system unbootable.\nNothing is written to the disk until you save."));
+            crate::theme::callout(ui, true, |ui| {
+                ui.label(t!("잘못 고치면 데이터가 손상되거나 시스템이 시작되지 않을 수 있습니다. 저장하기 전에는 디스크에 아무것도 쓰지 않습니다.", "Careless changes can destroy data or make the system unbootable. Nothing is written to the disk until you save."));
+            });
             ui.checkbox(&mut self.cfg.disk_write_warn, t!("쓰기 권한으로 디스크 열 때 알리기", "Warn when opening a disk with write access"));
-            ui.horizontal(|ui| {
-                if ui.button(t!("쓰기 권한으로 열기", "Open with write access")).clicked() {
-                    answer = Some(false);
-                }
-                if ui.button(t!("읽기 전용으로 열기", "Open read-only")).clicked() {
+            crate::theme::footer(ui, |ui| {
+                if ui.add(crate::theme::primary(ui, t!("읽기 전용으로 열기", "Open read-only"))).clicked() {
                     answer = Some(true);
                 }
-                if ui.button(t!("취소", "Cancel")).clicked() {
+                if ui.add(crate::theme::secondary(t!("쓰기 권한으로 열기", "Open with write access"))).clicked() {
+                    answer = Some(false);
+                }
+                if ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked() {
                     self.tools.dev.write_warn = None;
                 }
             });
@@ -287,29 +308,40 @@ impl App {
         }
         let mut open = true;
         let mut ok = None;
-        egui::Window::new(t!("섹터 크기", "Sector size")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        let mut cancel = false;
+        crate::theme::dialog(t!("섹터 크기", "Sector size")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             let s = &mut self.tools.dev.sector;
-            ui.label(t!("섹터 크기 지정:", "Sector size:"));
-            egui::ComboBox::from_id_salt("sector_size").selected_text(s.text.clone()).width(240.0).show_ui(ui, |ui| {
-                for (n, label) in sector_presets() {
-                    if ui.selectable_label(s.text == n.to_string(), label).clicked() {
-                        s.text = n.to_string();
+            crate::theme::form(ui, "sector_form", |ui| {
+                crate::theme::label(ui, t!("흔한 크기", "Preset"));
+                egui::ComboBox::from_id_salt("sector_size").selected_text(s.text.clone()).width(240.0).show_ui(ui, |ui| {
+                    for (n, label) in sector_presets() {
+                        if ui.selectable_label(s.text == n.to_string(), label).clicked() {
+                            s.text = n.to_string();
+                        }
                     }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(t!("직접 입력:", "Custom:"));
-                ui.add(egui::TextEdit::singleline(&mut s.text).desired_width(80.0));
-                ui.label(t!("바이트", "bytes"));
+                });
+                ui.end_row();
+                crate::theme::label(ui, t!("직접 입력", "Custom"));
+                ui.horizontal(|ui| {
+                    ui.add(crate::theme::field(&mut s.text).desired_width(100.0));
+                    crate::theme::note(ui, t!("바이트", "bytes"));
+                });
+                ui.end_row();
             });
             let v: Option<u32> = s.text.trim().parse().ok().filter(|&v: &u32| v > 0 && v <= 1 << 20);
-            if v.is_none() {
-                ui.colored_label(Color32::RED, t!("1 ~ 1048576 사이의 숫자를 입력하세요.", "Enter a number between 1 and 1048576."));
-            }
-            if ui.add_enabled(v.is_some(), egui::Button::new(t!("확인", "OK"))).clicked() {
-                ok = v;
-            }
+            crate::theme::error_line(ui, v.is_none().then_some(t!("1 ~ 1048576 사이의 숫자를 입력하세요.", "Enter a number between 1 and 1048576.")));
+            crate::theme::footer(ui, |ui| {
+                if ui.add_enabled(v.is_some(), crate::theme::primary(ui, t!("확인", "OK"))).clicked() {
+                    ok = v;
+                }
+                if ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked() {
+                    cancel = true;
+                }
+            });
         });
+        if cancel {
+            open = false;
+        }
         if let Some(sz) = ok {
             let s = &mut self.tools.dev.sector;
             s.open = false;
@@ -356,7 +388,7 @@ impl App {
             self.active = i;
             return;
         }
-        match RamSource::open(pid, name) {
+        match RamSource::open(pid) {
             Ok(src) => {
                 let ro = !src.writable();
                 let mut doc = Document::open_device(Box::new(src), dev, format!("{name} (PID {pid})"));
@@ -385,13 +417,13 @@ impl App {
         let mut open = true;
         let mut chosen: Option<(u32, String)> = None;
         let mut restart = false;
-        egui::Window::new(t!("메인 메모리 열기", "Open main memory")).open(&mut open).collapsible(false).default_size([520.0, 460.0]).show(ctx, |ui| {
+        let mut cancel = false;
+        crate::theme::dialog(t!("메인 메모리 열기", "Open main memory")).open(&mut open).collapsible(false).default_size([520.0, 460.0]).show(ctx, |ui| {
             restart = admin_hint(ui);
             let r = &mut self.tools.dev.ram;
             ui.horizontal(|ui| {
-                ui.label(t!("찾기:", "Search:"));
-                ui.add(egui::TextEdit::singleline(&mut r.filter).desired_width(200.0));
-                if ui.button(t!("새로 고침", "Refresh")).clicked() {
+                ui.add(crate::theme::field(&mut r.filter).desired_width(260.0).hint_text(t!("이름이나 PID로 찾기", "Search by name or PID")));
+                if ui.add(crate::theme::secondary(t!("새로 고침", "Refresh"))).clicked() {
                     r.list = ram::processes();
                 }
             });
@@ -411,16 +443,20 @@ impl App {
                 ui.horizontal(|ui| {
                     for (k, (label, w)) in [(t!("이름", "Name"), 260.0), ("PID", 80.0), (t!("종류", "Type"), 80.0)].into_iter().enumerate() {
                         let arrow = if r.sort == k as u8 { if r.desc { " ▼" } else { " ▲" } } else { "" };
-                        if ui.add_sized([w, 18.0], egui::Button::new(RichText::new(format!("{label}{arrow}")).strong()).frame(false)).clicked() {
+                        let b = egui::Button::new(RichText::new(format!("{label}{arrow}")).strong()).frame(false);
+                        // The name column is left-aligned like its rows; numbers stay centered
+                        let r = if k == 0 { left_cell(ui, w, 18.0, b) } else { ui.add_sized([w, 18.0], b) };
+                        if r.clicked() {
                             sort_click = Some(k as u8);
                         }
                     }
                 });
-                let h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+                let h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
                 egui::ScrollArea::vertical().max_height(300.0).show_rows(ui, h, rows.len(), |ui, range| {
                     for p in &rows[range] {
                         ui.horizontal(|ui| {
-                            let resp = ui.add_sized([260.0, h], egui::Button::selectable(r.sel == Some(p.pid), p.name.as_str()));
+                            let resp = left_cell(ui, 260.0, h, egui::Button::selectable(r.sel == Some(p.pid), p.name.as_str()).truncate());
                             ui.add_sized([80.0, h], egui::Label::new(p.pid.to_string()));
                             ui.add_sized([80.0, h], egui::Label::new(match p.bits {
                                 32 => t!("32비트", "32-bit"),
@@ -448,14 +484,21 @@ impl App {
             if ui.checkbox(&mut self.cfg.ram_fold, t!("접근할 수 없는 메모리 영역 숨기기", "Hide inaccessible memory regions")).changed() {
                 self.cfg.save();
             }
-            ui.separator();
             let r = &mut self.tools.dev.ram;
-            if ui.add_enabled(r.sel.is_some(), egui::Button::new(t!("확인", "OK"))).clicked() {
-                if let Some(p) = r.list.iter().find(|p| Some(p.pid) == r.sel) {
-                    chosen = Some((p.pid, p.name.clone()));
+            crate::theme::footer(ui, |ui| {
+                if ui.add_enabled(r.sel.is_some(), crate::theme::primary(ui, t!("열기", "Open"))).clicked() {
+                    if let Some(p) = r.list.iter().find(|p| Some(p.pid) == r.sel) {
+                        chosen = Some((p.pid, p.name.clone()));
+                    }
                 }
-            }
+                if ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked() {
+                    cancel = true;
+                }
+            });
         });
+        if cancel {
+            open = false;
+        }
         if restart {
             self.restart_as_admin();
         }
@@ -589,7 +632,8 @@ impl App {
         let mut open = true;
         let mut start = false;
         let mut restart = false;
-        egui::Window::new(t!("디스크 복제", "Disk clone")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        let mut cancel = false;
+        crate::theme::dialog(t!("디스크 복제", "Disk clone")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             restart = admin_hint(ui);
             let c = &mut self.tools.dev.clone;
             let name = |sel: Option<usize>, list: &[DiskInfo]| match sel.and_then(|i| list.get(i)) {
@@ -597,7 +641,7 @@ impl App {
                 None => t!("디스크 이미지 파일", "Disk image file").into(),
             };
             for (k, label) in [t!("소스 디스크(&S)", "Source disk(&S)"), t!("목표 디스크(&T)", "Target disk(&T)")].into_iter().enumerate() {
-                ui.label(label.replace("(&S)", "").replace("(&T)", ""));
+                crate::theme::label(ui, &label.replace("(&S)", "").replace("(&T)", ""));
                 let sel = if k == 0 { &mut c.src } else { &mut c.dst };
                 egui::ComboBox::from_id_salt(("clone", k)).width(420.0).selected_text(name(*sel, &c.list)).show_ui(ui, |ui| {
                     ui.selectable_value(sel, None, t!("디스크 이미지 파일", "Disk image file"));
@@ -627,27 +671,36 @@ impl App {
             let dst = c.dst.map(|i| c.list[i].path.clone()).unwrap_or(c.dst_file.clone());
             let valid = !src.trim().is_empty() && !dst.trim().is_empty() && src != dst;
             if c.dst.is_some() {
-                ui.colored_label(Color32::from_rgb(200, 60, 0), t!("목표 디스크의 모든 데이터를 덮어씁니다.", "All data on the target disk will be overwritten."));
+                crate::theme::callout(ui, true, |ui| ui.label(t!("목표 디스크의 모든 데이터를 덮어씁니다.", "All data on the target disk will be overwritten.")));
             }
-            ui.separator();
-            if ui.add_enabled(valid, egui::Button::new(t!("확인", "OK"))).clicked() {
-                c.confirm = true;
-            }
+            crate::theme::footer(ui, |ui| {
+                if ui.add_enabled(valid, crate::theme::danger(ui, t!("복제...", "Clone..."))).clicked() {
+                    c.confirm = true;
+                }
+                if ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked() {
+                    cancel = true;
+                }
+            });
         });
+        if cancel {
+            open = false;
+        }
         if restart {
             self.restart_as_admin();
         }
         if self.tools.dev.clone.confirm {
             let c = &self.tools.dev.clone;
             let dst_name = c.dst.map(|i| c.list[i].name.clone()).unwrap_or(c.dst_file.clone());
-            let m = egui::Modal::new(egui::Id::unique("clone_confirm")).show(ctx, |ui| {
-                ui.heading(t!("디스크 복제", "Disk clone"));
-                ui.label(tf!("{dst_name}의 내용을 모두 덮어씁니다. 되돌릴 수 없습니다. 계속할까요?", "Everything on {dst_name} will be overwritten. This cannot be undone. Continue?"));
-                ui.horizontal(|ui| {
-                    if ui.button(t!("복제 시작", "Start cloning")).clicked() {
+            let m = crate::theme::modal(ctx, "clone_confirm").show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(egui::RichText::new(t!("디스크 복제", "Disk clone")).size(16.0).strong());
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(tf!("{dst_name}의 내용을 모두 덮어씁니다. 되돌릴 수 없습니다. 계속할까요?", "Everything on {dst_name} will be overwritten. This cannot be undone. Continue?")).wrap());
+                crate::theme::footer(ui, |ui| {
+                    if ui.add(crate::theme::danger(ui, t!("복제 시작", "Start cloning"))).clicked() {
                         start = true;
                     }
-                    if ui.button(t!("취소", "Cancel")).clicked() {
+                    if ui.add(crate::theme::secondary(t!("취소", "Cancel"))).clicked() {
                         self.tools.dev.clone.confirm = false;
                     }
                 });
@@ -690,4 +743,9 @@ impl App {
         self.ram_open_dialog(ctx);
         self.clone_dialog(ctx);
     }
+}
+
+/// A fixed-size cell whose button text is left-aligned (a horizontal layout centers button text).
+fn left_cell(ui: &mut egui::Ui, w: f32, h: f32, b: egui::Button<'_>) -> egui::Response {
+    ui.allocate_ui_with_layout(egui::vec2(w, h), egui::Layout::top_down(egui::Align::Min), |ui| ui.add(b.min_size(egui::vec2(w, h)))).inner
 }
