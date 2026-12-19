@@ -27,7 +27,7 @@ pub const NAMES: &[&str] = &[
     "go", "block", "bpr", "insert", "about", "message", "filter_note", "unsaved", "disk_change", "disk_deleted",
     "disk", "write_warn", "sector", "ram", "clone", "clone_confirm", "split", "concat", "shred", "shred_confirm",
     "export_settings", "fill", "options", "template_editor", "toolbar", "find", "replace", "replace_prompt",
-    "checksum", "stats", "compare",
+    "checksum", "stats", "compare", "readme",
 ];
 
 impl App {
@@ -36,6 +36,8 @@ impl App {
         match name {
             // The main window alone
             "main" => {}
+            // The main window with the structure view open, for the README
+            "readme" => self.tools.structure.show = true,
             "go" => {
                 self.goto.open = true;
                 self.goto.focus = true;

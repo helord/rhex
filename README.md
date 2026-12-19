@@ -8,6 +8,13 @@ See [FEATURES.md](FEATURES.md) for the complete checklist and current status.
 
 > rhex is an independent project. It is not affiliated with or endorsed by the author of HxD.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img alt="rhex hex editor on Windows: hex view of a PE executable with the structure view (DOS header, NT headers, section table, imports) and the data inspector" src="docs/screenshot.png">
+</picture>
+
+**[Download rhex for Windows](https://github.com/helord/rhex/releases/latest)** — one portable `.exe`, free and open source.
+
 ## Why rhex
 
 - **Huge files, instantly.** Open multi-gigabyte files (over 4 GB) in an instant; only the visible part is read.
