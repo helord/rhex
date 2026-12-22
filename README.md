@@ -15,6 +15,10 @@ See [FEATURES.md](FEATURES.md) for the complete checklist and current status.
 
 **[Download rhex for Windows](https://github.com/helord/rhex/releases/latest)** — one portable `.exe`, free and open source.
 
+## Why rhex exists
+
+HxD is a great hex editor, but its official site was unreachable when I needed it, and I did not want to download a program that edits disks and memory from a random mirror. So I wanted a hex editor whose download can be checked: the source is public, you can build it yourself, and releases can be verified (see [Verify a download](#verify-a-download)).
+
 ## Why rhex
 
 - **Huge files, instantly.** Open multi-gigabyte files (over 4 GB) in an instant; only the visible part is read.
@@ -136,6 +140,24 @@ If rhex is stopped in the middle of a save (power loss, killed in Task Manager),
 Get `rhex-1.0.0-windows-x64.zip` from the [Releases](https://github.com/helord/rhex/releases) page, unzip it anywhere and run `rhex.exe`. There is nothing to install: rhex is a single portable `.exe` for 64-bit Windows 10 and 11, with no runtime to install and no network access. `SHA256SUMS.txt` on the release page lets you check the download.
 
 rhex is not code-signed yet, so Windows SmartScreen may say it "protected your PC" the first time; choose **More info → Run anyway**.
+
+### Verify a download
+
+Only download rhex from [github.com/helord/rhex](https://github.com/helord/rhex/releases).
+
+**Checksum.** Compare the output with `SHA256SUMS.txt` on the release page:
+
+```powershell
+Get-FileHash rhex-*-windows-x64.zip
+```
+
+**Build provenance.** Releases after 1.0.0 are built from the public source by [GitHub Actions](.github/workflows/build.yml), which signs a statement of the exact commit each file was built from. With the [GitHub CLI](https://cli.github.com/):
+
+```powershell
+gh attestation verify (Get-Item rhex-*-windows-x64.zip) --repo helord/rhex
+```
+
+Version 1.0.0 was built on the developer's own PC and has a checksum only.
 
 ### Build from source
 

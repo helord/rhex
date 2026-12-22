@@ -1,0 +1,101 @@
+# Builds rhex.exe from the public source on GitHub's own machines and signs a build provenance
+# attestation, so anyone can check that a download was made from this repository:
+#   gh attestation verify rhex-<version>-windows-x64.zip --repo helord/rhex
+#
+# Pushes and pull requests are tested and built. A tag "v<version>" also makes a draft release.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Actions are pinned to exact commits
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default $env:RUST_VERSION
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match version $version in Cargo.toml"
+          }
+          # build.rs only warns when rc.exe is missing; a release must have its version information
+          $info = (Get-Item target/release/rhex.exe).VersionInfo
+          if ($info.ProductName -ne 'rhex') { throw 'rhex.exe has no icon and version information' }
+
+          $name = "rhex-$version-windows-x64"
+          New-Item -ItemType Directory "out/$name/templates" | Out-Null
+          Copy-Item target/release/rhex.exe, README.md, LICENSE-MIT, LICENSE-APACHE "out/$name"
+          Copy-Item templates/*.rtpl "out/$name/templates"
+          Compress-Archive "out/$name/*" "out/$name.zip"
+          $zip = (Get-FileHash "out/$name.zip").Hash.ToLower()
+          $exe = (Get-FileHash "out/$name/rhex.exe").Hash.ToLower()
+          "$zip  $name.zip`n$exe  rhex.exe" | Set-Content out/SHA256SUMS.txt
+          Get-Content out/SHA256SUMS.txt
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            out/*.zip
+            out/*/rhex.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rhex-windows-x64
+          path: |
+            out/*.zip
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Create a draft release from the built files
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name rhex-windows-x64 --dir files
+          gh release create "$GITHUB_REF_NAME" files/* --draft --verify-tag --title "rhex ${GITHUB_REF_NAME#v}" --generate-notes
