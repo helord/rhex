@@ -137,7 +137,7 @@ If rhex is stopped in the middle of a save (power loss, killed in Task Manager),
 
 ### Download
 
-Get `rhex-1.0.0-windows-x64.zip` from the [Releases](https://github.com/helord/rhex/releases) page, unzip it anywhere and run `rhex.exe`. There is nothing to install: rhex is a single portable `.exe` for 64-bit Windows 10 and 11, with no runtime to install and no network access. `SHA256SUMS.txt` on the release page lets you check the download.
+Get `rhex-<version>-windows-x64.zip` from the [Releases](https://github.com/helord/rhex/releases) page, unzip it anywhere and run `rhex.exe`. There is nothing to install: rhex is a single portable `.exe` for 64-bit Windows 10 and 11, with no runtime to install and no network access. `SHA256SUMS.txt` on the release page lets you check the download.
 
 rhex is not code-signed yet, so Windows SmartScreen may say it "protected your PC" the first time; choose **More info → Run anyway**.
 

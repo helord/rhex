@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1
+
+No changes to the program itself; this release changes how it is built.
+
+- `rhex.exe` and the zip are now built from the public source on GitHub Actions, with a signed build provenance attestation. See [Verify a download](README.md#verify-a-download).
+- README: screenshots, why rhex exists, and how to verify a download.
+
 ## 1.0.0
 
 First release of **rhex**, a free, open-source hex editor, disk editor and RAM editor for Windows written in Rust, covering the full feature set of the classic HxD 2.5 hex editor.
