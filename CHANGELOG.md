@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.1
+
+- Fixed: with two files side by side (compare or tiled), a click in a dialog lying over the other file switched to that file, so Find and Replace could work on the wrong one
+- Fixed: while comparing, no other tab could be shown; now it can, and the comparison is back when one of the two files is chosen again
+- Fixed: opening another tab while comparing could move the panels below the hex views
+- Fixed: closing a tab to the left of the current one switched to another file
+
 ## 1.1.0
 
 - Structure view: opens by itself for recognised file formats, tints the parts of the file in the hex view (View menu to turn off), and can list the fields of each row beside that row (**By row**)

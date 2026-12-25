@@ -161,7 +161,7 @@ impl App {
 
     /// Notes need the hex view of this document right beside the panel.
     pub(super) fn notes_possible(&self) -> bool {
-        self.tools.structure.beside && self.layout == super::WinLayout::Maximized && self.tools.compare.active.is_none()
+        self.tools.structure.beside && self.layout == super::WinLayout::Maximized && self.compare_shown().is_none()
     }
 
     /// True while the panel shows notes beside the rows instead of the table.

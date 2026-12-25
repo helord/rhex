@@ -89,8 +89,6 @@ pub struct CompareUi {
     pub vertical: bool,
     /// 비교 중인 두 문서
     pub active: Option<(usize, usize)>,
-    /// 비교 화면에서 키보드를 받는 쪽 (0 = a, 1 = b)
-    pub focus: usize,
 }
 
 pub struct ReplacePrompt {
@@ -484,6 +482,9 @@ impl App {
         if a >= self.docs.len() || b >= self.docs.len() {
             self.tools.compare.active = None;
             return;
+        }
+        if self.active != a && self.active != b {
+            self.active = a;
         }
         let da = &self.docs[a];
         // 현재 차이 영역 다음부터 / 앞에서
@@ -1213,13 +1214,16 @@ impl App {
         }
     }
 
+    /// The two compared documents, while one of them is the active tab. Another tab shows as usual
+    /// and the comparison is back as soon as one of the two is chosen again.
+    pub(super) fn compare_shown(&self) -> Option<(usize, usize)> {
+        let (a, b) = self.tools.compare.active?;
+        (a != b && a.max(b) < self.docs.len() && (self.active == a || self.active == b)).then_some((a, b))
+    }
+
     /// 비교 중이면 두 문서를 나란히 그린다. 그렸으면 true.
     pub(super) fn compare_view(&mut self, ui: &mut Ui, focused: bool) -> Option<Vec<hexview::ViewAction>> {
-        let (a, b) = self.tools.compare.active?;
-        if a >= self.docs.len() || b >= self.docs.len() || a == b {
-            self.tools.compare.active = None;
-            return None;
-        }
+        let (a, b) = self.compare_shown()?;
         let full = ui.available_rect_before_wrap();
         let vertical = self.tools.compare.vertical;
         let (r1, r2) = if vertical {
@@ -1230,14 +1234,14 @@ impl App {
             (egui::Rect::from_min_max(full.min, egui::pos2(mid - 2.0, full.max.y)), egui::Rect::from_min_max(egui::pos2(mid + 2.0, full.min.y), full.max))
         };
         // 클릭한 쪽이 키보드를 받는다
-        if let Some(p) = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }) {
+        if let Some(p) = super::press_in(ui) {
             if r1.contains(p) {
-                self.tools.compare.focus = 0;
+                self.active = a;
             } else if r2.contains(p) {
-                self.tools.compare.focus = 1;
+                self.active = b;
             }
         }
-        let fidx = self.tools.compare.focus;
+        let fidx = usize::from(self.active == b);
         let mut out = Vec::new();
         for (k, (rect, idx)) in [(r1, a), (r2, b)].into_iter().enumerate() {
             let title = self.docs[idx].title.clone();
@@ -1247,7 +1251,6 @@ impl App {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("cmp", k)));
             let acts = hexview::show(&mut child, &mut self.docs[idx], &self.cfg.view, self.cfg.palette(), &self.table, focused && k == fidx, None);
             if k == fidx {
-                self.active = idx;
                 out = acts;
             }
         }
@@ -1685,7 +1688,7 @@ impl App {
             let (a, b) = (self.tools.compare.a, self.tools.compare.b);
             self.tools.compare.open = false;
             self.tools.compare.active = Some((a, b));
-            self.tools.compare.focus = 0;
+            self.active = a;
             for i in [a, b] {
                 self.docs[i].set_caret(0, false);
             }

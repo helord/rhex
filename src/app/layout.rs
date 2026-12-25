@@ -67,7 +67,7 @@ impl App {
     pub(super) fn tiled_view(&mut self, ui: &mut Ui, focused: bool, horizontal: bool) -> Vec<ViewAction> {
         let full = ui.available_rect_before_wrap();
         let rects = tiles(full, self.docs.len(), horizontal);
-        if let Some(p) = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }) {
+        if let Some(p) = super::press_in(ui) {
             if let Some(i) = rects.iter().position(|r| r.contains(p)) {
                 self.active = i;
             }
