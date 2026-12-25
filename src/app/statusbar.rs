@@ -56,14 +56,17 @@ impl App {
         // 왼쪽: 위치 · 선택 · 값 · 진행 중인 작업 · 알림
         if let Some(d) = self.docs.get_mut(self.active) {
             pair(ui, t!("위치", "Offset"), fmt(d.caret));
+            // 좁은 창에서는 오른쪽 단추와 겹치지 않게 덜 중요한 것부터 뺀다
+            let room = ui.ctx().content_rect().width();
             match d.selection() {
+                _ if room < 560.0 => {}
                 Some((s, e)) => pair(ui, t!("선택", "Selection"), crate::template::size_text(e - s)),
                 None => pair(ui, t!("크기", "Size"), crate::template::size_text(d.len())),
             }
             // 커서 위치의 값: 4바이트가 남아 있으면 u32, 아니면 u8 (바이트 순서는 데이터 변환기 설정)
             let mut b = [0u8; 4];
             let n = (d.len().saturating_sub(d.caret)).min(4) as usize;
-            if n > 0 && d.buf.read(d.caret, &mut b[..n]).is_ok() {
+            if n > 0 && room >= 680.0 && d.buf.read(d.caret, &mut b[..n]).is_ok() {
                 let v = if n == 4 {
                     let x = if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) };
                     format!("u32 {x}")
@@ -72,9 +75,23 @@ impl App {
                 };
                 pair(ui, t!("값", "Value"), v);
             }
+            if room >= 900.0 {
+                let at = d.selection().map_or(d.caret, |s| s.0);
+                if let Some(p) = self.tools.structure.path_at(d.uid, at) {
+                    ui.label(RichText::new(p).color(weak));
+                    ui.add_space(10.0);
+                }
+            }
         }        self.job_status(ui);
         if !self.status.is_empty() {
-            ui.label(RichText::new(&self.status).color(weak));
+            // 긴 경로가 오른쪽 단추를 덮지 않게 자르고, 전체는 풍선 도움말로
+            let w = ui.available_width() - 340.0;
+            if w > 60.0 {
+                ui.scope(|ui| {
+                    ui.set_max_width(w);
+                    ui.add(egui::Label::new(RichText::new(&self.status).color(weak)).truncate()).on_hover_text(&self.status);
+                });
+            }
         }
 
         // 오른쪽: 보기 설정 (오른쪽에서 왼쪽으로 쌓는다)

@@ -10,7 +10,7 @@ See [FEATURES.md](FEATURES.md) for the complete checklist and current status.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-  <img alt="rhex hex editor on Windows: hex view of a PE executable with the structure view (DOS header, NT headers, section table, imports) and the data inspector" src="docs/screenshot.png">
+  <img alt="rhex hex editor on Windows: hex view of a PE executable with its headers tinted, the structure view (DOS header, NT headers, section table, imports) and the data inspector" src="docs/screenshot.png">
 </picture>
 
 **[Download rhex for Windows](https://github.com/helord/rhex/releases/latest)** — one portable `.exe`, free and open source.
@@ -53,8 +53,14 @@ HxD is a great hex editor, but its official site was unreachable when I needed i
 ### Structure view (file format templates)
 - Recognises the file format automatically and shows its headers and fields as a tree: **PE executables (EXE, DLL, SYS)** with sections, **imported and exported functions**, data directories, digital signature and overlay; **ELF** (Linux/Android executables and shared libraries, 32/64-bit, both byte orders) with program and section headers; **PNG** chunks with **CRC check**; **BMP** headers and palette; **WAV** format and duration; **ZIP** local headers and central directory
 - Click a field to select its bytes in the hex view; double-click a number to edit it in place
+- The parts of the file are tinted in the hex view, and **By row** lists the fields of every row right beside it
 - Damaged or suspicious values (bad CRC, wrong signature, data cut off) are shown in red — handy for repairing broken files
 - **Your own templates:** describe any binary format — game save files, firmware headers, network packets, proprietary formats — in a small C-like struct language, try it with **Apply** in the built-in template editor and save it
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-rows-dark.png">
+  <img alt="rhex structure view, By row: PE header fields such as AddressOfEntryPoint and ImageBase listed beside the hex rows they are stored in" src="docs/screenshot-rows.png">
+</picture>
 
 #### Writing a template
 
@@ -112,7 +118,7 @@ struct Save {
 ### Workspace
 - Standard and format **toolbars**, with customizable buttons
 - **MDI layouts:** tabs (maximized), cascade, tile horizontally / vertically
-- **Dockable panels:** data inspector, structure view, results and memory sections dock left, right, bottom or float
+- **Dockable panels:** data inspector, structure view, results and memory sections dock left, right, bottom or float; drag their edges to resize them, and they rearrange themselves when the window gets narrow
 - **Explorer context menu:** "Open with rhex" and "Open with rhex (read-only)"
 - Single instance (files open in the running rhex) or multiple instances
 

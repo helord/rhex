@@ -31,6 +31,63 @@ impl ToolWin {
             ToolWin::Structure => "structure",
         }
     }
+
+    /// Width a side panel gets when there is room for it.
+    fn pref_width(self) -> f32 {
+        match self {
+            ToolWin::Inspector => 300.0,
+            ToolWin::Structure => 420.0,
+            ToolWin::Results => 420.0,
+            ToolWin::Sections => 470.0,
+        }
+    }
+}
+
+/// Narrowest useful tool panel: a label and a 20-digit number still fit on one line.
+const MIN_W: f32 = 250.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Bottom,
+}
+
+/// The inner edge of a panel, which can be dragged to resize it.
+pub struct Edge {
+    key: &'static str,
+    rect: Rect,
+    side: Side,
+}
+
+/// Where the panels docked at the sides go.
+#[derive(Debug, PartialEq)]
+pub enum Arrange {
+    /// Next to each other, with these widths
+    Side(Vec<f32>),
+    /// On top of each other in one column of this width
+    Stack(f32),
+    /// Below the hex view
+    Below,
+}
+
+/// `total` is the width of the window, `hex` what the hex view needs, `panels` the (wanted, smallest) widths.
+pub fn arrange(total: f32, hex: f32, panels: &[(f32, f32)]) -> Arrange {
+    let spare = total - hex;
+    let mut later: f32 = panels.iter().map(|p| p.1).sum();
+    if later <= spare || panels.is_empty() {
+        let mut left = spare;
+        let widths = panels.iter().map(|&(want, min)| {
+            later -= min;
+            let w = want.clamp(min, (left - later).max(min)).round();
+            left -= w;
+            w
+        });
+        return Arrange::Side(widths.collect());
+    }
+    let min = panels.iter().map(|p| p.1).fold(0.0, f32::max);
+    let want = panels.iter().map(|p| p.0).fold(min, f32::max);
+    if min <= spare { Arrange::Stack(want.min(spare).round()) } else { Arrange::Below }
 }
 
 const DOCKS: [&str; 4] = ["left", "right", "bottom", "float"];
@@ -56,10 +113,13 @@ impl App {
 
     fn close_tool(&mut self, t: ToolWin) {
         match t {
-            ToolWin::Inspector => self.tools.show_inspector = false,
+            ToolWin::Inspector => {
+                self.cfg.show_inspector = false;
+                self.cfg.save();
+            }
             ToolWin::Results => self.tools.show_results = false,
             ToolWin::Sections => self.tools.dev.show_sections = false,
-            ToolWin::Structure => self.tools.structure.show = false,
+            ToolWin::Structure => self.show_structure(false),
         }
     }
 
@@ -70,7 +130,23 @@ impl App {
         let tk = *crate::theme::tokens(ui.visuals().dark_mode);
         ui.horizontal(|ui| {
             ui.set_min_height(24.0);
-            ui.label(egui::RichText::new(t.title()).size(12.5).color(if active { tk.accent } else { tk.text_weak }));
+            ui.label(egui::RichText::new(t.title()).size(13.0).strong().color(if active { tk.accent } else { tk.text }));
+            if t == ToolWin::Structure && self.notes_possible() {
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (notes, text, tip) in [
+                    (false, t!("표", "Table"), t!("모든 항목을 표로", "All fields in a table")),
+                    (true, t!("줄별 설명", "By row"), t!("각 줄에 있는 항목을 그 줄 옆에", "The fields of each row, beside that row")),
+                ] {
+                    let on = self.cfg.structure_notes == notes;
+                    let rt = egui::RichText::new(text).size(12.5).color(if on { tk.text } else { tk.text_weak });
+                    let b = egui::Button::new(rt).fill(if on { tk.control } else { egui::Color32::TRANSPARENT }).frame_when_inactive(on).min_size(egui::vec2(0.0, 22.0));
+                    if ui.add(b).on_hover_text(tip).clicked() && !on {
+                        self.cfg.structure_notes = notes;
+                        self.cfg.save();
+                    }
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 if ui.add(crate::theme::icon_button(crate::theme::ICON_CLOSE, 9.0)).on_hover_text(t!("닫기", "Close")).clicked() {
@@ -97,6 +173,11 @@ impl App {
 
     fn tool_contents(&mut self, ui: &mut Ui, t: ToolWin) {
         self.tool_header(ui, t);
+        if t == ToolWin::Structure && self.notes_on() {
+            // 줄별 설명은 헥스 화면을 그린 뒤에 (스크롤 위치가 정해진 다음)
+            self.tools.structure.notes_rect = Some(ui.max_rect());
+            return;
+        }
         match t {
             ToolWin::Inspector => self.inspector_panel(ui),
             ToolWin::Results => self.results_panel(ui),
@@ -105,42 +186,168 @@ impl App {
         }
     }
 
-    /// Shows a tool window at its dock side, or floating. Returns its rectangle.
-    pub(super) fn show_tool(&mut self, ui: &mut Ui, t: ToolWin) -> Option<Rect> {
-        let side = self.dock_of(t).clone();
-        // 위치마다 다른 id: 크기 기억이 섞이지 않게
-        let pid = egui::Id::unique((t.id(), side.as_str()));
-        let (def_w, def_h) = match t {
-            ToolWin::Inspector => (380.0, 260.0),
-            ToolWin::Results => (420.0, 180.0),
-            ToolWin::Sections => (470.0, 220.0),
-            ToolWin::Structure => (420.0, 260.0),
-        };
-        match side.as_str() {
-            "left" => Some(egui::Panel::left(pid).resizable(true).default_size(def_w).min_size(200.0).show(ui, |ui| self.tool_contents(ui, t)).response.rect),
-            "right" => Some(egui::Panel::right(pid).resizable(true).default_size(def_w).min_size(200.0).show(ui, |ui| self.tool_contents(ui, t)).response.rect),
-            "bottom" => Some(egui::Panel::bottom(pid).resizable(true).default_size(def_h).min_size(80.0).show(ui, |ui| self.tool_contents(ui, t)).response.rect),
-            _ => {
-                let ctx = ui.ctx().clone();
-                // 처음 뜰 때는 메뉴·도구 모음을 가리지 않게 편집 영역 오른쪽 위에
-                let area = ui.available_rect_before_wrap();
-                let pos = egui::pos2((area.right() - def_w - 24.0).max(area.left()), area.top() + 24.0);
-                egui::Window::new(t.title())
-                    .id(pid)
-                    .title_bar(false)
-                    .default_pos(pos)
-                    .constrain_to(area)
-                    .resizable(true)
-                    .default_size([def_w, def_h.max(240.0)])
-                    .show(&ctx, |ui| self.tool_contents(ui, t))
-                    .map(|r| r.response.rect)
+    /// Shows a floating tool window. Returns its rectangle.
+    fn float_tool(&mut self, ui: &mut Ui, t: ToolWin) -> Option<Rect> {
+        let ctx = ui.ctx().clone();
+        // 처음 뜰 때는 메뉴·도구 모음을 가리지 않게 편집 영역 오른쪽 위에
+        let area = ui.available_rect_before_wrap();
+        let w = t.pref_width().min(area.width() - 24.0);
+        let pos = egui::pos2((area.right() - w - 24.0).max(area.left()), area.top() + 24.0);
+        egui::Window::new(t.title())
+            .id(egui::Id::unique((t.id(), "float")))
+            .title_bar(false)
+            .default_pos(pos)
+            .constrain_to(area)
+            .resizable(true)
+            .default_size([w, 320.0])
+            .show(&ctx, |ui| self.tool_contents(ui, t))
+            .map(|r| r.response.rect)
+    }
+
+    /// Draws a tool window inside a part of a panel.
+    fn tool_in(&mut self, ui: &mut Ui, rect: Rect, t: ToolWin) -> Rect {
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(t.id()).max_rect(rect.shrink2(egui::vec2(10.0, 3.0))));
+        child.shrink_clip_rect(rect);
+        self.tool_contents(&mut child, t);
+        rect
+    }
+
+    /// Shows all open tool windows. The hex view keeps the width it needs (`hex_w`); the panels at its
+    /// sides share what is left: side by side, then stacked in one column, then below the hex view.
+    /// Returns the rectangles of the tool windows and the draggable edges for `drag_edges`.
+    pub(super) fn show_tools(&mut self, ui: &mut Ui, hex_w: f32) -> (Vec<(Option<ToolWin>, Rect)>, Vec<Edge>) {
+        let mut rects = Vec::new();
+        let mut edges = Vec::new();
+        let (mut sides, mut bottoms, mut floats) = (Vec::new(), Vec::new(), Vec::new());
+        // 바깥쪽부터: 섹션, 데이터 변환기, 구조 (오른쪽에서는 데이터 변환기가 맨 오른쪽)
+        let open = self.visible_tools();
+        for t in [ToolWin::Sections, ToolWin::Inspector, ToolWin::Structure, ToolWin::Results] {
+            if open.contains(&t) {
+                match self.dock_of(t).as_str() {
+                    "left" | "right" => sides.push(t),
+                    "bottom" => bottoms.push(t),
+                    _ => floats.push(t),
+                }
+            }
+        }
+        let frame = egui::Frame::new().fill(ui.visuals().panel_fill);
+        let area = ui.available_rect_before_wrap();
+        let wants: Vec<(f32, f32)> = sides.iter().map(|&t| (self.cfg.tool_sizes.get(t.id()).copied().unwrap_or(t.pref_width()), MIN_W)).collect();
+        // 줄별 설명은 헥스 화면과 줄이 맞아야 하므로 옆에 있을 때만
+        self.tools.structure.beside = false;
+        match arrange(area.width(), hex_w, &wants) {
+            Arrange::Side(mut widths) => {
+                // 헥스 화면이 쓰고 남는 폭은 구조 패널이 쓴다
+                let rest = area.width() - hex_w - widths.iter().sum::<f32>();
+                if let (Some(w), Some(ToolWin::Structure)) = (widths.last_mut(), sides.last()) {
+                    if rest > 0.0 && !self.cfg.tool_sizes.contains_key("structure") {
+                        *w = (*w + rest.floor()).min(760.0).max(*w);
+                    }
+                }
+                for (&t, w) in sides.iter().zip(widths) {
+                    let left = self.dock_of(t) == "left";
+                    self.tools.structure.beside |= t == ToolWin::Structure;
+                    let id = egui::Id::unique((t.id(), "side"));
+                    let p = if left { egui::Panel::left(id) } else { egui::Panel::right(id) };
+                    let r = p.resizable(false).exact_size(w).frame(frame).show(ui, |ui| {
+                        let r = ui.max_rect();
+                        self.tool_in(ui, r, t)
+                    });
+                    rects.push((Some(t), r.response.rect));
+                    edges.push(Edge { key: t.id(), rect: r.response.rect, side: if left { Side::Left } else { Side::Right } });
+                }
+            }
+            Arrange::Stack(w) => {
+                let left = sides.iter().all(|&t| self.dock_of(t) == "left");
+                let p = if left { egui::Panel::left("tools_stack") } else { egui::Panel::right("tools_stack") };
+                // 위에서 아래로: 구조, 데이터 변환기, 섹션
+                sides.reverse();
+                p.resizable(false).exact_size(w).frame(frame).show(ui, |ui| self.split(ui, &sides, true, &mut rects));
+            }
+            Arrange::Below => {
+                sides.reverse();
+                sides.append(&mut bottoms);
+                bottoms = sides;
+            }
+        }
+        if !bottoms.is_empty() {
+            let area = ui.available_rect_before_wrap();
+            let want = self.cfg.tool_sizes.get("bottom").copied().unwrap_or(area.height() * 0.4);
+            let h = want.clamp(100.0, (area.height() * 0.65).max(100.0));
+            let r = egui::Panel::bottom("tools_bottom").resizable(false).exact_size(h).frame(frame).show(ui, |ui| self.split(ui, &bottoms, false, &mut rects));
+            edges.push(Edge { key: "bottom", rect: r.response.rect, side: Side::Bottom });
+        }
+        for t in floats {
+            if let Some(r) = self.float_tool(ui, t) {
+                rects.push((Some(t), r));
+            }
+        }
+        (rects, edges)
+    }
+
+    /// Splits a panel evenly between tool windows, with hairlines in between.
+    fn split(&mut self, ui: &mut Ui, tools: &[ToolWin], vertical: bool, rects: &mut Vec<(Option<ToolWin>, Rect)>) {
+        let full = ui.max_rect();
+        let line = Stroke::new(1.0, crate::theme::tokens(ui.visuals().dark_mode).border);
+        let n = tools.len() as f32;
+        for (i, &t) in tools.iter().enumerate() {
+            let (a, b) = (i as f32 / n, (i + 1) as f32 / n);
+            let r = if vertical {
+                Rect::from_x_y_ranges(full.x_range(), egui::lerp(full.y_range(), a).round()..=egui::lerp(full.y_range(), b).round())
+            } else {
+                Rect::from_x_y_ranges(egui::lerp(full.x_range(), a).round()..=egui::lerp(full.x_range(), b).round(), full.y_range())
+            };
+            self.tool_in(ui, r, t);
+            if i > 0 && vertical {
+                ui.painter().hline(r.x_range(), r.top() + 0.5, line);
+            } else if i > 0 {
+                ui.painter().vline(r.left() + 0.5, r.y_range(), line);
+            }
+            rects.push((Some(t), r));
+        }
+        ui.advance_cursor_after_rect(full);
+    }
+
+    /// Lets the user drag the inner edge of a panel. The wanted size is remembered, so a panel that had to
+    /// shrink in a small window gets its size back in a larger one. Call after the hex view was drawn.
+    pub(super) fn drag_edges(&mut self, ui: &mut Ui, edges: &[Edge]) {
+        for e in edges {
+            let r = e.rect;
+            let hit = match e.side {
+                Side::Left => Rect::from_x_y_ranges(r.right() - 3.0..=r.right() + 3.0, r.y_range()),
+                Side::Right => Rect::from_x_y_ranges(r.left() - 3.0..=r.left() + 3.0, r.y_range()),
+                Side::Bottom => Rect::from_x_y_ranges(r.x_range(), r.top() - 3.0..=r.top() + 3.0),
+            };
+            let resp = ui.interact(hit, egui::Id::unique(("tool_edge", e.key)), egui::Sense::click_and_drag()).on_hover_text_at_pointer(t!("끌어서 크기 조절, 두 번 눌러 기본 크기로", "Drag to resize, double-click for the default size"));
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(if e.side == Side::Bottom { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
+                let line = Stroke::new(2.0, crate::theme::tokens(ui.visuals().dark_mode).accent);
+                match e.side {
+                    Side::Bottom => ui.painter().hline(r.x_range(), r.top(), line),
+                    Side::Left => ui.painter().vline(r.right(), r.y_range(), line),
+                    Side::Right => ui.painter().vline(r.left(), r.y_range(), line),
+                };
+            }
+            if resp.double_clicked() {
+                self.cfg.tool_sizes.remove(e.key);
+            }
+            if resp.double_clicked() || resp.drag_stopped() {
+                self.cfg.save();
+            }
+            if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+                let size = match e.side {
+                    Side::Left => p.x - r.left(),
+                    Side::Right => r.right() - p.x,
+                    Side::Bottom => r.bottom() - p.y,
+                };
+                self.cfg.tool_sizes.insert(e.key.to_string(), size.max(if e.side == Side::Bottom { 100.0 } else { MIN_W }));
             }
         }
     }
 
     fn visible_tools(&self) -> Vec<ToolWin> {
         let mut v = Vec::new();
-        if self.tools.show_inspector && !self.docs.is_empty() {
+        if self.cfg.show_inspector && !self.docs.is_empty() {
             v.push(ToolWin::Inspector);
         }
         if self.tools.show_results {
@@ -149,7 +356,7 @@ impl App {
         if self.tools.dev.show_sections && self.has_sections() {
             v.push(ToolWin::Sections);
         }
-        if self.tools.structure.show && !self.docs.is_empty() {
+        if self.structure_visible() {
             v.push(ToolWin::Structure);
         }
         v
@@ -191,7 +398,7 @@ impl App {
         let enter = sc(Modifiers::NONE, Key::Enter);
         match tool {
             ToolWin::Inspector => {
-                let shown: Vec<_> = self.cfg.insp_items.iter().filter(|i| i.show).map(|i| i.ty).collect();
+                let shown = super::insp::visual_order(&self.cfg.insp_items);
                 if shown.is_empty() {
                     return;
                 }
@@ -203,6 +410,7 @@ impl App {
                         (Some(i), false) => i.saturating_sub(1),
                     };
                     self.tools.insp_sel = Some(shown[i]);
+                    self.tools.insp_reveal = true;
                 }
                 if enter {
                     self.tools.insp_edit_request = true;
@@ -264,5 +472,38 @@ pub fn mark_active(ui: &Ui, rect: Rect, active: bool) {
     if active {
         let c = crate::theme::tokens(ui.visuals().dark_mode).accent;
         ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("tool_active"))).hline(rect.x_range(), rect.top() + 1.0, Stroke::new(2.0, c));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panels_give_way_to_the_hex_view() {
+        let two = [(300.0, 250.0), (380.0, 250.0)];
+        // room for both at the wanted width
+        assert_eq!(arrange(1600.0, 640.0, &two), Arrange::Side(vec![300.0, 380.0]));
+        // the inner one shrinks first
+        assert_eq!(arrange(1280.0, 640.0, &two), Arrange::Side(vec![300.0, 340.0]));
+        assert_eq!(arrange(1140.0, 640.0, &two), Arrange::Side(vec![250.0, 250.0]));
+        assert_eq!(arrange(1000.0, 640.0, &two), Arrange::Stack(360.0));
+        assert_eq!(arrange(800.0, 640.0, &two), Arrange::Below);
+        assert_eq!(arrange(1000.0, 640.0, &two[..1]), Arrange::Side(vec![300.0]));
+        assert_eq!(arrange(500.0, 640.0, &[]), Arrange::Side(vec![]));
+    }
+
+    #[test]
+    fn side_panels_never_take_the_hex_views_width() {
+        for total in 300..2500 {
+            for panels in [&[(300.0, 250.0)][..], &[(900.0, 250.0), (900.0, 250.0)], &[(470.0, 250.0), (300.0, 250.0), (380.0, 250.0)]] {
+                let used = match arrange(total as f32, 640.0, panels) {
+                    Arrange::Side(w) => w.iter().sum(),
+                    Arrange::Stack(w) => w,
+                    Arrange::Below => 0.0,
+                };
+                assert!(used == 0.0 || total as f32 - used >= 639.0, "{total}: {used}");
+            }
+        }
     }
 }

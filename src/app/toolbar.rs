@@ -194,6 +194,12 @@ impl App {
         }
     }
 
+    /// Width of the standard toolbar's buttons in one row.
+    pub(super) fn toolbar_width(&self) -> f32 {
+        let items = parse_items(&self.cfg.toolbar_items);
+        items.iter().map(|&t| if t == Tb::Sep { 15.0 } else { 34.0 }).sum::<f32>() + 2.0 * 34.0 + 24.0
+    }
+
     pub(super) fn standard_toolbar(&mut self, ui: &mut Ui) {
         let items = parse_items(&self.cfg.toolbar_items);
         let ctx = ui.ctx().clone();
@@ -221,9 +227,9 @@ impl App {
                 if ui.add(icon("\u{E713}")).on_hover_text(t!("설정", "Options")).clicked() {
                     run = Some(Tb::Options);
                 }
-                let on = self.tools.structure.show;
+                let on = self.structure_visible();
                 if ui.add(icon("\u{E8A0}").selected(on)).on_hover_text(t!("구조 패널", "Structure panel")).clicked() {
-                    self.tools.structure.show = !on;
+                    self.show_structure(!on);
                 }
             });
         });

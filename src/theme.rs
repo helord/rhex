@@ -534,6 +534,13 @@ pub fn radio_value<T: PartialEq>(ui: &mut egui::Ui, cur: &mut T, value: T, label
     }
     r
 }
+/// Colour of the n-th part of a file format (dots, names); its background tint is mixed from it.
+pub fn region_color(dark: bool, n: usize) -> Color32 {
+    const L: [Color32; 4] = [hex(0x2F6FDB), hex(0xB26A00), hex(0x7A4FD0), hex(0x17804A)];
+    const D: [Color32; 4] = [hex(0x6BA3FF), hex(0xE0A04A), hex(0xAE8DF5), hex(0x5FC28A)];
+    if dark { D[n % 4] } else { L[n % 4] }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

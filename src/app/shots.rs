@@ -13,13 +13,75 @@ pub struct Shot {
     opened: Option<std::time::Instant>,
     asked: bool,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    script: std::collections::VecDeque<Step>,
+}
+
+/// One frame of RHEX_SHOT=script.
+enum Step {
+    Wait,
+    Input(Vec<egui::Event>),
+    Size(egui::Vec2),
+    Shot(std::path::PathBuf),
+}
+
+/// RHEX_SHOT_SCRIPT: commands separated by `;`: `click X Y`, `dbl X Y`, `drag X Y X2 Y2`, `text ABC`,
+/// `key Enter`, `ctrl Z`, `size W H`, `wait N`, `shot FILE`.
+fn parse_script(s: &str) -> std::collections::VecDeque<Step> {
+    use egui::{Event, Key, Modifiers, PointerButton};
+    let mut out = std::collections::VecDeque::new();
+    let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for cmd in s.split(';').map(str::trim).filter(|c| !c.is_empty()) {
+        let (name, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
+        let n: Vec<f32> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        match (name, n.as_slice()) {
+            ("click" | "dbl", &[x, y]) => {
+                let p = egui::pos2(x, y);
+                out.push_back(Step::Input(vec![Event::PointerMoved(p)]));
+                out.push_back(Step::Wait);
+                for _ in 0..if name == "dbl" { 2 } else { 1 } {
+                    out.push_back(Step::Input(vec![press(p, true)]));
+                    out.push_back(Step::Input(vec![press(p, false)]));
+                }
+            }
+            ("drag", &[x, y, x2, y2]) => {
+                let (a, b) = (egui::pos2(x, y), egui::pos2(x2, y2));
+                out.push_back(Step::Input(vec![Event::PointerMoved(a)]));
+                out.push_back(Step::Wait);
+                out.push_back(Step::Input(vec![press(a, true)]));
+                for i in 1..=8 {
+                    out.push_back(Step::Input(vec![Event::PointerMoved(a.lerp(b, i as f32 / 8.0))]));
+                }
+                out.push_back(Step::Input(vec![press(b, false)]));
+            }
+            ("size", &[w, h]) => out.push_back(Step::Size(egui::vec2(w, h))),
+            ("wait", &[n]) => (0..n as usize).for_each(|_| out.push_back(Step::Wait)),
+            ("text", _) => out.push_back(Step::Input(vec![Event::Text(arg.to_string())])),
+            ("key" | "ctrl", _) => {
+                let Some(key) = Key::from_name(arg) else { panic!("unknown key {arg}") };
+                let modifiers = if name == "ctrl" { Modifiers::COMMAND | Modifiers::CTRL } else { Modifiers::NONE };
+                for pressed in [true, false] {
+                    out.push_back(Step::Input(vec![Event::ModifiersChanged(modifiers), Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]));
+                }
+                out.push_back(Step::Input(vec![Event::ModifiersChanged(Modifiers::NONE)]));
+            }
+            ("shot", _) => {
+                (0..20).for_each(|_| out.push_back(Step::Wait));
+                out.push_back(Step::Shot(arg.into()));
+                (0..10).for_each(|_| out.push_back(Step::Wait));
+            }
+            _ => panic!("bad script command: {cmd}"),
+        }
+        (0..4).for_each(|_| out.push_back(Step::Wait));
+    }
+    out
 }
 
 impl Shot {
     pub fn from_env() -> Option<Self> {
         let name = std::env::var("RHEX_SHOT").ok()?;
         let out = std::env::var_os("RHEX_SHOT_OUT")?.into();
-        Some(Self { name, out, frame: 0, opened: None, asked: false, done: Default::default() })
+        let script = std::env::var("RHEX_SHOT_SCRIPT").map(|s| parse_script(&s)).unwrap_or_default();
+        Some(Self { script, name, out, frame: 0, opened: None, asked: false, done: Default::default() })
     }
 }
 
@@ -35,9 +97,16 @@ impl App {
         let sample = self.docs.first().and_then(|d| d.path.clone()).unwrap_or_default();
         match name {
             // The main window alone
-            "main" => {}
+            "main" | "script" => {}
             // The main window with the structure view open, for the README
-            "readme" => self.tools.structure.show = true,
+            "readme" => {
+                self.cfg.show_structure = true;
+                if let Some(d) = self.docs.first_mut() {
+                    d.select(0x3C, 0x40);
+                    d.anchor = Some(0x40);
+                    d.caret = 0x3C;
+                }
+            }
             "go" => {
                 self.goto.open = true;
                 self.goto.focus = true;
@@ -160,6 +229,19 @@ impl App {
         }
     }
 
+    /// Feeds the next step of a script to the app as if it came from the mouse or keyboard.
+    pub(super) fn shot_script_input(&mut self, raw: &mut egui::RawInput) {
+        let Some(s) = self.shot.as_mut().filter(|s| s.name == "script") else { return };
+        // the real mouse must not disturb the script
+        raw.events.clear();
+        raw.focused = true;
+        if s.frame > 6 && matches!(s.script.front(), Some(Step::Input(_) | Step::Wait)) {
+            if let Some(Step::Input(ev)) = s.script.pop_front() {
+                raw.events = ev;
+            }
+        }
+    }
+
     /// Called at the start of every frame while a shot is pending.
     pub(super) fn shot_frame(&mut self, ctx: &egui::Context) {
         let Some(s) = self.shot.as_mut() else { return };
@@ -190,6 +272,25 @@ impl App {
                 let out = s.out.clone();
                 self.soak_frame(ctx, frame - 3, &out);
             }
+            return;
+        }
+        if s.name == "script" && !s.script.is_empty() {
+            match s.script.front() {
+                Some(Step::Size(v)) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(*v));
+                    s.script.pop_front();
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                Some(Step::Shot(p)) => {
+                    let p = p.clone();
+                    s.script.pop_front();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                        let _ = write_bmp(&p, &img);
+                    })));
+                }
+                _ => {}
+            }
+            ctx.request_repaint();
             return;
         }
         // Wait out the fade-in animation

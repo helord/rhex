@@ -84,7 +84,7 @@ impl App {
             ui.painter().rect_stroke(rect, 0.0, vis.widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
             let d = &self.docs[i];
             let title = format!("{}{}", d.title, if d.is_modified() { " *" } else { "" });
-            ui.painter().with_clip_rect(header.shrink2(Vec2::new(22.0, 0.0))).text(header.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(13.0), fg);
+            ui.painter().with_clip_rect(egui::Rect::from_min_max(header.min, header.max - Vec2::new(22.0, 0.0))).text(header.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(13.0), fg);
             let xr = Rect::from_center_size(header.right_center() - Vec2::new(11.0, 0.0), Vec2::splat(16.0));
             let xresp = ui.interact(xr, ui.scope_id().with(("tile_close", d.uid)), Sense::click());
             ui.painter().text(xr.center(), Align2::CENTER_CENTER, "×", FontId::proportional(14.0), if xresp.hovered() { vis.strong_text_color() } else { fg });
@@ -93,7 +93,7 @@ impl App {
             }
             let uid = d.uid;
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("tile", uid)));
-            let acts = hexview::show(&mut child, &mut self.docs[i], &self.cfg.view, self.cfg.palette(), &self.table, focused && active);
+            let acts = hexview::show(&mut child, &mut self.docs[i], &self.cfg.view, self.cfg.palette(), &self.table, focused && active, None);
             if active {
                 out = acts;
             }
@@ -148,7 +148,7 @@ impl App {
             let r = w.show(ctx, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("casc", uid)));
-                acts = hexview::show(&mut child, &mut self.docs[i], &self.cfg.view, self.cfg.palette(), &self.table, focused && active);
+                acts = hexview::show(&mut child, &mut self.docs[i], &self.cfg.view, self.cfg.palette(), &self.table, focused && active, None);
                 ui.allocate_rect(rect, Sense::hover());
             });
             if let Some(r) = r {

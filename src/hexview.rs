@@ -76,6 +76,99 @@ impl Default for ViewSettings {
     }
 }
 
+/// The parts of a recognised file format (tinted in the hex view) and its fields (the notes beside the rows).
+#[derive(Default)]
+pub struct Marks {
+    /// Sorted, not overlapping
+    pub regions: Vec<Region>,
+    /// Fields sorted by offset
+    pub notes: Vec<Note>,
+}
+
+pub struct Region {
+    pub off: u64,
+    pub end: u64,
+    pub name: String,
+    pub info: String,
+}
+
+pub struct Note {
+    pub off: u64,
+    pub size: u64,
+    pub text: String,
+}
+
+/// Width the hex view needs to show whole rows of `bpr` bytes, with its scrollbar.
+pub fn natural_width(ui: &Ui, len: u64, view: &ViewSettings, bpr: usize) -> f32 {
+    let cw = ui.fonts_mut(|f| f.glyph_width(&FontId::monospace(view.font_size), '0'));
+    let bpr = bpr.max(1);
+    (content_width(cw, offset_digits(view.offset_base, len), bpr, view.group.max(1), view.mode) + Roomy::full(cw).width(bpr, view.mode) + SB_W).ceil()
+}
+
+const SB_W: f32 = 16.0;
+/// Left margin
+const PAD: f32 = 14.0;
+/// Height of the column headings; the panel headers beside the hex view are as high.
+const HEAD_H: f32 = 32.0;
+
+/// Where the rows were drawn: top of the first one, row height, rows on screen and in all.
+#[derive(Clone, Copy, Default)]
+pub struct RowGeom {
+    pub top: f32,
+    pub rh: f32,
+    pub bpr: u64,
+    pub visible: u64,
+    pub total: u64,
+}
+
+/// Extra space in the columns. It is the same at every width, so nothing moves while a panel or the
+/// window is resized; only a view too narrow for it goes without.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Roomy {
+    /// Between the columns
+    col: f32,
+    /// After each byte
+    byte: f32,
+}
+
+impl Roomy {
+    fn full(cw: f32) -> Self {
+        Roomy { col: cw.round(), byte: (cw * 0.5).round() }
+    }
+
+    /// Width it adds to the content
+    fn width(&self, bpr: usize, mode: DisplayMode) -> f32 {
+        if mode == DisplayMode::Text { self.col } else { 2.0 * self.col + self.byte * bpr as f32 }
+    }
+
+    fn fitting(area_w: f32, content_w: f32, cw: f32, bpr: usize, mode: DisplayMode) -> Self {
+        let full = Self::full(cw);
+        if area_w >= content_w + full.width(bpr, mode) { full } else { Self::default() }
+    }
+}
+
+/// Mouse wheel over the rows (also over the notes beside them).
+pub fn wheel(ui: &Ui, doc: &mut Document, rh: f32, max_top: u64) {
+    let dy = ui.input(|i| i.smooth_scroll_delta.y);
+    if dy != 0.0 && rh > 0.0 {
+        doc.scroll_accum -= dy / rh;
+        let whole = doc.scroll_accum.trunc();
+        doc.scroll_accum -= whole;
+        doc.top_row = (doc.top_row as i128 + whole as i128).clamp(0, max_top as i128) as u64;
+    }
+}
+
+fn content_width(cw: f32, off_digits: usize, bpr: usize, group: usize, mode: DisplayMode) -> f32 {
+    let mut chars = off_digits + 2;
+    if mode != DisplayMode::Text {
+        chars += Layout::hex_width_chars(bpr, group) + 2;
+    }
+    if mode != DisplayMode::Hex {
+        chars += bpr + 1;
+    }
+    chars as f32 * cw + PAD + 6.0
+}
+
 /// 화면이 앱에 요청하는 동작(클립보드 등 앱이 처리할 것).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewAction {
@@ -179,6 +272,7 @@ struct Layout {
     left: f32,
     cw: f32,
     rh: f32,
+    roomy: Roomy,
     bpr: usize,
     group: usize,
     off_digits: usize,
@@ -265,7 +359,7 @@ impl Layout {
         2 * i + i / self.group + if has_split(self.bpr, self.group) { i / 8 } else { 0 }
     }
     fn hex_byte_x(&self, i: usize) -> f32 {
-        self.hex_x.unwrap() + self.hex_chars_before(i) as f32 * self.cw
+        self.hex_x.unwrap() + self.hex_chars_before(i) as f32 * self.cw + i as f32 * self.roomy.byte
     }
     /// Space after byte `i` up to the next byte (0 inside a group).
     fn hex_gap_after(&self, i: usize) -> f32 {
@@ -302,7 +396,7 @@ fn fit_bpr(width: f32, cw: f32, off_chars: usize, group: usize, mode: DisplayMod
         if mode != DisplayMode::Hex {
             chars += n + 1;
         }
-        if chars as f32 * cw + 16.0 > width {
+        if chars as f32 * cw + PAD + 6.0 > width {
             break;
         }
         best = n;
@@ -311,7 +405,7 @@ fn fit_bpr(width: f32, cw: f32, off_chars: usize, group: usize, mode: DisplayMod
     best
 }
 
-pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette, table: &CharTable, focused: bool) -> Vec<ViewAction> {
+pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette, table: &CharTable, focused: bool, marks: Option<&Marks>) -> Vec<ViewAction> {
     let mut actions = Vec::new();
     let c = colors(pal, ui.visuals().dark_mode);
     let font = FontId::monospace(view.font_size);
@@ -320,7 +414,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette,
     let rh = (view.font_size * view.line_spacing.clamp(1.2, 2.5)).round();
 
     let full = ui.available_rect_before_wrap();
-    let sb_w = 16.0;
+    let sb_w = SB_W;
     let mut area = Rect::from_min_max(full.min, Pos2::new(full.max.x - sb_w, full.max.y));
     let mut sb_rect = Rect::from_min_max(Pos2::new(full.max.x - sb_w, full.min.y), full.max);
 
@@ -334,16 +428,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette,
     };
 
     // 내용 폭이 창보다 넓으면 가로 스크롤 (아래에 가로 스크롤바)
-    let content_w = {
-        let mut chars = off_digits + 2;
-        if view.mode != DisplayMode::Text {
-            chars += Layout::hex_width_chars(bpr, group) + 2;
-        }
-        if view.mode != DisplayMode::Hex {
-            chars += bpr + 1;
-        }
-        chars as f32 * cw + 12.0
-    };
+    let content_w = content_width(cw, off_digits, bpr, group, view.mode);
     let hsb_h = 14.0;
     let max_scroll_x = (content_w - area.width()).max(0.0);
     let hsb_rect = (max_scroll_x > 0.0).then(|| {
@@ -353,23 +438,26 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette,
     });
     doc.scroll_x = doc.scroll_x.clamp(0.0, max_scroll_x);
 
-    let left = area.min.x + 6.0 - doc.scroll_x;
-    let mut x = left + (off_digits + 2) as f32 * cw;
+    // 창 너비에 맞추기는 바이트를 되도록 많이 보이려는 것이므로 간격을 넓히지 않는다
+    let roomy = if view.fit_to_window { Roomy::default() } else { Roomy::fitting(area.width(), content_w, cw, bpr, view.mode) };
+    let left = area.min.x + PAD - doc.scroll_x;
+    let mut x = left + (off_digits + 2) as f32 * cw + roomy.col;
     let hex_x = if view.mode != DisplayMode::Text {
         let hx = x;
-        x += (Layout::hex_width_chars(bpr, group) + 2) as f32 * cw;
+        x += (Layout::hex_width_chars(bpr, group) + 2) as f32 * cw + roomy.byte * bpr as f32 + roomy.col;
         Some(hx)
     } else {
         None
     };
     let text_x = if view.mode != DisplayMode::Hex { Some(x) } else { None };
 
-    let data_top = area.min.y + rh + 4.0;
+    let data_top = area.min.y + (rh + 4.0).max(HEAD_H);
     let rows_visible = (((area.max.y - data_top) / rh).floor().max(1.0)) as u64;
     doc.prune_undefined_folds();
     let map = RowMap::new(&doc.folds, bpr as u64);
     let total_rows = map.total(len / bpr as u64 + 1);
-    let lay = Layout { left, cw, rh, bpr, group, off_digits, data_top, hex_x, text_x, rows_visible, total_rows, map };
+    doc.rows = RowGeom { top: data_top, rh, bpr: bpr as u64, visible: rows_visible, total: total_rows };
+    let lay = Layout { left, cw, rh, roomy, bpr, group, off_digits, data_top, hex_x, text_x, rows_visible, total_rows, map };
 
     let response = ui.allocate_rect(area, Sense::click_and_drag());
     let max_top = total_rows.saturating_sub(rows_visible);
@@ -402,12 +490,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette,
                 actions.push(ViewAction::Zoom(size));
             }
         }
-        let dy = ui.input(|i| i.smooth_scroll_delta.y);        if dy != 0.0 {
-            doc.scroll_accum -= dy / rh;
-            let whole = doc.scroll_accum.trunc();
-            doc.scroll_accum -= whole;
-            doc.top_row = (doc.top_row as i128 + whole as i128).clamp(0, max_top as i128) as u64;
-        }
+        wheel(ui, doc, rh, max_top);
     }
 
     // ── 마우스 선택
@@ -523,14 +606,15 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette,
     }
     doc.top_row = doc.top_row.min(max_top);
 
-    // ── 스크롤바
+    // ── 스크롤바 (먼저 전체를 칠해서 두 스크롤바가 만나는 모서리가 비지 않게)
+    ui.painter_at(full).rect_filled(full, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
     scrollbar(ui, sb_rect, doc, total_rows, rows_visible);
     if let Some(r) = hsb_rect {
         hscrollbar(ui, r, doc, max_scroll_x, area.width());
     }
 
     // ── 그리기
-    paint(ui, area, doc, view, table, &lay, &c, &font, focused);
+    paint(ui, area, doc, view, table, &lay, &c, &font, focused, marks);
     actions
 }
 
@@ -729,13 +813,13 @@ fn hscrollbar(ui: &mut Ui, rect: Rect, doc: &mut Document, max_scroll: f32, view
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table: &CharTable, lay: &Layout, c: &Colors, font: &FontId, focused: bool) {
+fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table: &CharTable, lay: &Layout, c: &Colors, font: &FontId, focused: bool, marks: Option<&Marks>) {
     let painter = ui.painter_at(area);
     painter.rect_filled(area, CornerRadius::ZERO, c.bg);
     let left = lay.left;
     let cw = lay.cw;
     let bpr = lay.bpr;
-    let header_bottom = area.min.y + lay.rh + 2.0;
+    let header_bottom = lay.data_top - 2.0;
     // 글자를 줄 가운데에, 캐럿 칸은 글자 높이에 맞춰 (줄 전체보다 조금 작게)
     let ty = ((lay.rh - ui.fonts_mut(|f| f.row_height(font))) / 2.0).round().max(0.0);
     let inset = (ty - 2.0).max(0.0);
@@ -756,7 +840,7 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
 
     // 열 사이 가는 선: 오프셋 | 16진 | 텍스트
     let rule = Stroke::new(1.0, c.rule);
-    let rule_x = |x: f32| (x - cw).round() + 0.5;
+    let rule_x = |x: f32| (x - cw - lay.roomy.col / 2.0).round() + 0.5;
     if let Some(hx) = lay.hex_x {
         painter.vline(rule_x(hx), area.y_range(), rule);
     }
@@ -765,7 +849,7 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
     }
 
     // 머리글
-    let hy = area.min.y + 1.0 + ty;
+    let hy = (area.min.y + (header_bottom - area.min.y - lay.rh) / 2.0 + ty).round();
     // 주소 열 머리글은 비워 둔다 (진법은 상태 표시줄에 있다)
     if lay.hex_x.is_some() {
         for i in 0..bpr {
@@ -799,6 +883,8 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
     let undef_bg = crate::theme::tokens(ui.visuals().dark_mode).faint;
     let sel = doc.selection();
     let len = doc.len();
+    let dark = ui.visuals().dark_mode;
+    let mut tinted = vec![false; bpr];
 
     for r in 0..=lay.rows_visible {
         let vrow = doc.top_row + r;
@@ -833,6 +919,24 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
         doc.buf.unreadable_mask(row_off, &mut unread);
         let off_col = if vrow == caret_vrow { c.text } else { c.offset };
         painter.text(Pos2::new(left, y + ty), egui::Align2::LEFT_TOP, view.offset_base.format(row_off, lay.off_digits), font.clone(), off_col);
+        tinted.fill(false);
+        if let Some(m) = marks {
+            let row_end = (row_off + bpr as u64).min(len);
+            let first = m.regions.partition_point(|g| g.end <= row_off);
+            for (n, g) in m.regions.iter().enumerate().skip(first).take_while(|(_, g)| g.off < row_end) {
+                let (i0, i1) = ((g.off.max(row_off) - row_off) as usize, (g.end.min(row_end) - row_off) as usize);
+                let bg = mix(c.bg, crate::theme::region_color(dark, n), if dark { 0.17 } else { 0.11 });
+                if lay.hex_x.is_some() {
+                    let half = (cw + lay.roomy.byte) / 2.0;
+                    let (x0, x1) = (lay.hex_byte_x(i0) - half, if i1 < bpr { lay.hex_byte_x(i1) - half } else { lay.hex_byte_x(i1 - 1) + 2.0 * cw + half });
+                    painter.rect_filled(Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + lay.rh)), CornerRadius::ZERO, bg);
+                }
+                if lay.text_x.is_some() {
+                    painter.rect_filled(Rect::from_min_max(Pos2::new(lay.text_byte_x(i0), y), Pos2::new(lay.text_byte_x(i1), y + lay.rh)), CornerRadius::ZERO, bg);
+                }
+                tinted[i0..i1].fill(true);
+            }
+        }
         for i in 0..bpr {
             let idx = i;
             let off = row_off + i as u64;
@@ -847,7 +951,7 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                 c.modified
             } else if b == 0 {
                 c.dim
-            } else if (0x21..=0x7E).contains(&b) {
+            } else if (0x21..=0x7E).contains(&b) && !tinted[i] {
                 c.ascii
             } else if (i / lay.group) % 2 == 1 {
                 c.alt
@@ -890,7 +994,7 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
                 let ch = if unread[idx] { '?' } else { table.display(b) };
                 // 표시할 수 없는 바이트는 '.'으로 나오므로 진짜 '.'과 구별되게 흐리게
                 let unprintable = ch == '.' && b != b'.';
-                let fg = if selected { c.sel_text } else if modified[idx] { c.modified } else if unprintable { c.dim } else if (0x21..=0x7E).contains(&b) { c.ascii } else { c.text };
+                let fg = if selected { c.sel_text } else if modified[idx] { c.modified } else if unprintable { c.dim } else if (0x21..=0x7E).contains(&b) && !tinted[i] { c.ascii } else { c.text };
                 if !undef[idx] {
                     if modified[idx] && !selected {
                         if c.mod_bg != Color32::TRANSPARENT {
@@ -954,10 +1058,22 @@ mod tests {
     use super::*;
 
     fn lay(bpr: usize, group: usize) -> Layout {
-        Layout { left: 0.0, cw: 10.0, rh: 20.0, bpr, group, off_digits: 8, data_top: 20.0, hex_x: Some(100.0), text_x: None, rows_visible: 10, total_rows: 10, map: RowMap::default() }
+        Layout { left: 0.0, cw: 10.0, rh: 20.0, roomy: Roomy::default(), bpr, group, off_digits: 8, data_top: 20.0, hex_x: Some(100.0), text_x: None, rows_visible: 10, total_rows: 10, map: RowMap::default() }
     }
 
     /// Every point of a byte's two digits hits that byte; the gap after it hits its low nibble.
+    /// Resizing must not move the bytes: every width with room for the spacing gives the same one.
+    #[test]
+    fn spacing_does_not_depend_on_width() {
+        let (cw, bpr, mode) = (8.0, 16, DisplayMode::HexAndText);
+        let content = content_width(cw, 8, bpr, 1, mode);
+        let need = content + Roomy::full(cw).width(bpr, mode);
+        for w in 0..2000 {
+            assert_eq!(Roomy::fitting(need + w as f32, content, cw, bpr, mode), Roomy::full(cw));
+        }
+        assert_eq!(Roomy::fitting(need - 1.0, content, cw, bpr, mode), Roomy::default());
+    }
+
     #[test]
     fn hit_test_with_8_byte_gap() {
         for group in [1, 2, 4, 8, 16] {

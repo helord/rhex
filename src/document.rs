@@ -27,6 +27,8 @@ pub struct Document {
     pub readonly: bool,
     pub top_row: u64,
     pub scroll_accum: f32,
+    /// Where the hex view last drew its rows, so the notes panel can line up with them
+    pub rows: crate::hexview::RowGeom,
     /// Horizontal scroll position of the hex view in pixels
     pub scroll_x: f32,
     /// Imported document: undefined gaps are folded (and folds that are no longer undefined are dropped)
@@ -71,6 +73,7 @@ impl Document {
             readonly: false,
             top_row: 0,
             scroll_accum: 0.0,
+            rows: Default::default(),
             scroll_x: 0.0,
             fold_undefined: false,
             uid: {

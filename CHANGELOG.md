@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Structure view: opens by itself for recognised file formats, tints the parts of the file in the hex view (View menu to turn off), and can list the fields of each row beside that row (**By row**)
+- Data inspector: integers in one signed / unsigned table; date and time, instruction and less common types are folded away until opened
+- Window layout follows the window size: panels sit side by side, then stacked, then below the hex view, so the hex and text columns stay visible
+- Panel sizes, open panels and the chosen view are remembered; double-click a panel edge for its default size
+- Selecting a field shows its value in the data inspector
+- Fixed: title cut off in tiled windows, long status text drawn over the buttons at the right
+
 ## 1.0.1
 
 No changes to the program itself; this release changes how it is built.

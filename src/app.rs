@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 mod devices;
 mod options;
+mod insp;
 mod toolwin;
 mod layout;
 mod toolbar;
@@ -1048,8 +1049,16 @@ impl App {
                         self.open_toolbar_customize();
                     }
                 });
-                crate::theme::check(ui, &mut self.tools.show_inspector, t!("데이터 변환기", "Data inspector"));
-                crate::theme::check(ui, &mut self.tools.structure.show, t!("구조 (파일 형식 분석)", "Structure (file format)"));
+                if crate::theme::check(ui, &mut self.cfg.show_inspector, t!("데이터 변환기", "Data inspector")).changed() {
+                    self.cfg.save();
+                }
+                let mut on = self.structure_visible();
+                if crate::theme::check(ui, &mut on, t!("구조 (파일 형식 분석)", "Structure (file format)")).changed() {
+                    self.show_structure(on);
+                }
+                if crate::theme::check(ui, &mut self.cfg.structure_marks, t!("구조를 색으로 구분", "Color the structure")).changed() {
+                    self.cfg.save();
+                }
                 crate::theme::check(ui, &mut self.tools.dev.show_sections, t!("메모리 섹션 목록", "Memory sections"));
                 if crate::theme::check(ui, &mut self.tools.show_results, t!("결과 (체크섬 · 검색 결과)", "Results (checksums · search results)")).clicked() {
                     ui.close();
@@ -1221,7 +1230,7 @@ impl App {
                     if d.is_modified() && !br_resp.hovered() {
                         // 고친 문서: 닫기 단추 자리에 점 (단추에 마우스를 올리면 ×)
                         ui.painter().circle_filled(br.center(), 4.0, text_col);
-                    } else if hovered || br_resp.hovered() {
+                    } else if active || hovered || br_resp.hovered() {
                         ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, crate::theme::ICON_CLOSE, egui::FontId::new(9.0, egui::FontFamily::Name("icons".into())), text_col);
                     }                    if br_resp.clicked() {
                         close = Some(i);
@@ -1618,6 +1627,11 @@ impl eframe::App for App {
         }
     }
 
+    #[cfg(debug_assertions)]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.shot_script_input(raw);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         #[cfg(debug_assertions)]
@@ -1683,12 +1697,25 @@ impl eframe::App for App {
         // 메뉴·툴바·탭 줄은 편집 영역과 같은 바탕의 한 덩어리로 (구분선은 탭 줄 아래 한 줄만)
         let top_fill = crate::theme::tokens(ui.visuals().dark_mode).canvas;
         let top_frame = |m: egui::Margin| egui::Frame::new().fill(top_fill).inner_margin(m);
+        // 폭이 되면 메뉴와 도구 단추를 한 줄에, 모자라면 두 줄로
+        let bar_w = self.toolbar_width();
+        let one_row = self.cfg.show_std_toolbar && ui.available_width() >= t!(350.0, 430.0) + bar_w;
         egui::Panel::top("menu").frame(top_frame(egui::Margin::symmetric(6, 2))).show_separator_line(false).show(ui, |ui| {
-            self.menu_bar(ui);
+            if one_row {
+                let (full, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
+                let (l, r) = full.split_left_right_at_x(full.right() - bar_w);
+                let row = |ui: &mut Ui, rect: egui::Rect, id: &str| ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                let mut left = row(ui, l, "menu_part");
+                self.menu_bar(&mut left);
+                let mut right = row(ui, r.shrink2(egui::vec2(0.0, 3.0)), "toolbar_part");
+                self.standard_toolbar(&mut right);
+            } else {
+                self.menu_bar(ui);
+            }
         });
-        if self.cfg.show_std_toolbar || self.cfg.show_fmt_toolbar {
+        if (self.cfg.show_std_toolbar && !one_row) || self.cfg.show_fmt_toolbar {
             egui::Panel::top("toolbars").frame(top_frame(egui::Margin::symmetric(4, 3))).show_separator_line(false).show(ui, |ui| {
-                if self.cfg.show_std_toolbar {
+                if self.cfg.show_std_toolbar && !one_row {
                     self.standard_toolbar(ui);
                 }
                 if self.cfg.show_fmt_toolbar {
@@ -1702,23 +1729,22 @@ impl eframe::App for App {
         if self.docs.get(self.active).is_some_and(|d| d.buf.source.sector_size().is_some()) {
             egui::Panel::top("sector_bar").show(ui, |ui| self.sector_toolbar(ui));
         }
-        let mut tool_rects: Vec<(Option<toolwin::ToolWin>, egui::Rect)> = Vec::new();
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| self.status_bar(ui));
         });
-        let shown = [
-            (toolwin::ToolWin::Sections, self.tools.dev.show_sections && self.has_sections()),
-            (toolwin::ToolWin::Structure, self.tools.structure.show && !self.docs.is_empty()),
-            (toolwin::ToolWin::Results, self.tools.show_results),
-            (toolwin::ToolWin::Inspector, self.tools.show_inspector && !self.docs.is_empty()),
-        ];
-        for (t, on) in shown {
-            if on {
-                if let Some(r) = self.show_tool(ui, t) {
-                    tool_rects.push((Some(t), r));
-                }
+        self.refresh_structure();
+        // 헥스 화면이 필요한 폭을 먼저 잡고 나머지를 패널이 나눠 쓴다
+        let full_w = ui.available_width();
+        let hex_w = match self.docs.get(self.active) {
+            Some(d) if self.layout == WinLayout::Maximized && self.tools.compare.active.is_none() => {
+                let v = &self.cfg.view;
+                let w = hexview::natural_width(ui, d.len(), v, v.bytes_per_row);
+                // 한 줄이 아주 긴 설정이면 16바이트 폭만 지키고 나머지는 가로로 스크롤
+                if v.fit_to_window || full_w - w < 250.0 { w.min(hexview::natural_width(ui, d.len(), v, 16)) } else { w }
             }
-        }
+            _ => full_w * 0.5,
+        };
+        let (mut tool_rects, edges) = self.show_tools(ui, hex_w);
         for (t, r) in &tool_rects {
             toolwin::mark_active(ui, *r, self.tools.active_tool == *t);
         }
@@ -1728,6 +1754,8 @@ impl eframe::App for App {
         let editor_keys = !dialogs_open && self.tools.active_tool.is_none();
         let mut cascade_area = None;
         let central = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            // 창 배열의 빈 곳과 틈이 칠해지지 않은 채(검은색) 남지 않게
+            ui.painter().rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, crate::theme::tokens(ui.visuals().dark_mode).faint);
             if let Some(acts) = self.compare_view(ui, editor_keys) {
                 actions = acts;
             } else if !self.docs.is_empty() && self.layout == WinLayout::Cascade {
@@ -1737,13 +1765,16 @@ impl eframe::App for App {
             } else if !self.docs.is_empty() && matches!(self.layout, WinLayout::TileHorizontal | WinLayout::TileVertical) {
                 actions = self.tiled_view(ui, editor_keys, self.layout == WinLayout::TileHorizontal);
             } else if let Some(d) = self.docs.get_mut(self.active) {
-                actions = hexview::show(ui, d, &self.cfg.view, self.cfg.palette(), &self.table, editor_keys);
+                let marks = self.tools.structure.marks(d.uid, self.cfg.structure_marks);
+                actions = hexview::show(ui, d, &self.cfg.view, self.cfg.palette(), &self.table, editor_keys, marks);
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(t!("파일을 열거나 여기로 끌어다 놓으세요.  (Ctrl+O 열기, Ctrl+N 새로 만들기)", "Open a file or drop it here.  (Ctrl+O open, Ctrl+N new)"));
                 });
             }
         });
+        self.structure_rows(ui);
+        self.drag_edges(ui, &edges);
         if let Some(area) = cascade_area {
             actions = self.cascade_view(&ctx, area, editor_keys);
         }

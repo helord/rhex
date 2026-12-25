@@ -1,6 +1,6 @@
 //! 2단계 기능의 화면: 찾기·바꾸기, 데이터 변환기, 체크섬, 통계, 파일 비교, 결과 패널, 백그라운드 작업.
 
-use super::App;
+use super::{insp, App};
 use crate::checksum::{Algo, CrcParams, CustomSum, Hasher};
 use crate::document::Document;
 use crate::hexview;
@@ -146,7 +146,6 @@ pub struct Tools {
     pub job_version: Option<u64>,
     pub results: Vec<(u64, usize)>,
     pub results_doc: Option<usize>,
-    pub show_inspector: bool,
     pub show_results: bool,
     pub results_tab: ResultsTab,
     pub insp: Opts,
@@ -173,6 +172,8 @@ pub struct Tools {
     pub results_sel: Option<usize>,
     pub results_scroll: bool,
     pub insp_edit_request: bool,
+    /// Unfold the section of the selected type (it was chosen with the keyboard)
+    pub insp_reveal: bool,
     pub structure: super::structure::StructureUi,
 }
 
@@ -184,7 +185,6 @@ impl Default for Tools {
             job_version: None,
             results: Vec::new(),
             results_doc: None,
-            show_inspector: true,
             show_results: false,
             results_tab: ResultsTab::Checksums,
             insp: Opts { big_endian: false, ints_hex: false },
@@ -209,6 +209,7 @@ impl Default for Tools {
             results_sel: None,
             results_scroll: false,
             insp_edit_request: false,
+            insp_reveal: false,
             structure: Default::default(),
         }
     }
@@ -847,175 +848,209 @@ impl App {
             t.plugins = Some(p);
             t.plugin_errors = e;
         }
-        ui.horizontal(|ui| {
-            ui.label(t!("바이트 순서:", "Byte order:"));
-            ui.radio_value(&mut t.insp.big_endian, false, t!("리틀 엔디언", "Little endian"));
-            ui.radio_value(&mut t.insp.big_endian, true, t!("빅 엔디언", "Big endian"));
-        });
-        ui.checkbox(&mut t.insp.ints_hex, t!("정수를 16진수로 표시", "Show integers as hex"));
-        // 배열 탐색 (선택한 형식 기준)
         let mut nav: Option<u8> = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            crate::theme::segmented(ui, &mut t.insp.big_endian, &[(false, t!("리틀", "Little")), (true, t!("빅", "Big"))]);
+            let hex = Button::new(t!("16진", "Hex")).selected(t.insp.ints_hex).frame_when_inactive(t.insp.ints_hex).min_size(egui::vec2(0.0, 26.0));
+            if ui.add(hex).on_hover_text(t!("정수를 16진수로 표시", "Show integers as hex")).clicked() {
+                t.insp.ints_hex = !t.insp.ints_hex;
+            }
+            // 배열 탐색 (선택한 형식의 크기만큼 이동)
             let en = t.insp_sel.is_some();
-            ui.label(t!("배열:", "Array:"));
-            if ui.add_enabled(en, Button::new("⏮")).on_hover_text(t!("첫 번째 원소", "First element")).clicked() {
-                nav = Some(0);
-            }
-            if ui.add_enabled(en, Button::new("◀")).on_hover_text(t!("이전 원소", "Previous element")).clicked() {
-                nav = Some(1);
-            }
-            if ui.add_enabled(en, Button::new("▶")).on_hover_text(t!("다음 원소", "Next element")).clicked() {
-                nav = Some(2);
-            }
-            if ui.add_enabled(en, Button::new("⏭")).on_hover_text(t!("마지막 원소", "Last element")).clicked() {
-                nav = Some(3);
-            }
-            if let Some(ty) = t.insp_sel {
-                ui.label(RichText::new(ty.name()).weak());
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (n, g, tip) in [
+                (0, "\u{E892}", t!("배열의 첫 번째 원소", "First element of the array")),
+                (1, "\u{E76B}", t!("이전 원소", "Previous element")),
+                (2, "\u{E76C}", t!("다음 원소", "Next element")),
+                (3, "\u{E893}", t!("배열의 마지막 원소", "Last element of the array")),
+            ] {
+                let r = ui.add_enabled(en, crate::theme::icon_button(g, 11.0).min_size(egui::vec2(21.0, 26.0)));
+                if r.on_hover_text(tip).on_disabled_hover_text(t!("형식을 고르면 그 크기만큼 앞뒤로 이동합니다", "Pick a type to step through an array of it")).clicked() {
+                    nav = Some(n);
+                }
             }
         });
-        ui.separator();
+        ui.add_space(2.0);
 
         let caret = d.caret;
         let bytes = d.read_range(caret, caret + 16).unwrap_or_default();
         let len = d.len();
         let mut write: Option<Vec<u8>> = None;
         let mut goto: Option<u64> = None;
+        let can_edit = d.can_edit();
+        let opts = t.insp;
+        let table = &self.table;
+        let items = &self.cfg.insp_items;
+        let shown = |ty: Ty| items.iter().any(|i| i.ty == ty && i.show);
+        let decode = |ty: Ty| inspector::decode(ty, &bytes, opts, table, caret);
+        if std::mem::take(&mut t.insp_edit_request) {
+            if let Some(ty) = t.insp_sel.filter(|ty| !ty.read_only() && can_edit && shown(*ty)) {
+                t.insp_edit = Some((ty, decode(ty).unwrap_or_default()));
+            }
+        }
+        let sel = t.insp_sel;
+        let reveal = std::mem::take(&mut t.insp_reveal);
+        let mut act: Option<(Ty, insp::Act)> = None;
+        let mut plugin_act: Option<(usize, insp::Act)> = None;
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            egui::Grid::new("insp").num_columns(2).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-                for item in self.cfg.insp_items.iter().filter(|i| i.show) {
-                    let ty = item.ty;
-                    let sel = t.insp_sel == Some(ty);
-                    let name_r = ui.selectable_label(sel, item.label());
-                    if sel && std::mem::take(&mut t.insp_edit_request) && !ty.read_only() && d.can_edit() {
-                        let v = inspector::decode(ty, &bytes, t.insp, &self.table, caret).unwrap_or_default();
-                        t.insp_edit = Some((ty, v));
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // 오른쪽 스크롤바와 선택 바탕이 놓일 자리
+            ui.set_max_width(ui.available_width() - 8.0);
+            let edit = &mut t.insp_edit;
+            type Edit = Option<(Ty, String)>;
+            type Did = Option<(Ty, insp::Act)>;
+            let one = |ui: &mut Ui, edit: &mut Edit, act: &mut Did, ty: Ty, label: &str| {
+                let val = decode(ty);
+                let editing = edit.as_mut().filter(|e| e.0 == ty).map(|e| &mut e.1);
+                let c = insp::Cell { id: egui::Id::unique(("insp", ty as u8)), val: &val, selected: sel == Some(ty), can_edit: can_edit && !ty.read_only(), editing, title: ty.name() };
+                if let Some(a) = insp::row(ui, label, c) {
+                    *act = Some((ty, a));
+                }
+            };
+            if !insp::grouped(items) {
+                for i in items.iter().filter(|i| i.show) {
+                    one(ui, edit, &mut act, i.ty, i.label());
+                }
+            } else {
+                // 정수: 부호 있음·없음을 한 줄에. 64비트는 자릿수가 많아 두 줄로
+                if insp::INTS.iter().any(|&(_, s, u)| shown(s) || shown(u)) {
+                    insp::int_head(ui);
+                }
+                for (bits, s, u) in insp::INTS {
+                    let label = tf!("{bits}비트", "{bits}-bit");
+                    if bits == 64 {
+                        if shown(s) {
+                            one(ui, edit, &mut act, s, &label);
+                        }
+                        if shown(u) {
+                            one(ui, edit, &mut act, u, if shown(s) { t!("부호 없음", "unsigned") } else { &label });
+                        }
+                        continue;
                     }
-                    if name_r.clicked() {
-                        t.insp_sel = Some(ty);
+                    if !shown(s) && !shown(u) {
+                        continue;
                     }
-                    let val = inspector::decode(ty, &bytes, t.insp, &self.table, caret);
-                    let editing = matches!(&t.insp_edit, Some((e, _)) if *e == ty);
-                    if editing {
-                        let mut done = false;
-                        let mut cancel = false;
-                        if let Some((_, buf)) = &mut t.insp_edit {
-                            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY));
-                            if !r.has_focus() && !r.lost_focus() {
-                                r.request_focus();
-                            }
-                            if r.lost_focus() {
-                                if ui.input(|i| i.key_pressed(Key::Enter)) {
-                                    done = true;
-                                } else {
-                                    cancel = true;
-                                }
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), insp::ROW_H), egui::Sense::hover());
+                    ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), ui.visuals().weak_text_color());
+                    let (l, mid) = insp::int_columns(rect);
+                    for (ty, x) in [(s, l..=mid), (u, mid + 14.0..=rect.right())] {
+                        if shown(ty) {
+                            let val = decode(ty);
+                            let editing = edit.as_mut().filter(|e| e.0 == ty).map(|e| &mut e.1);
+                            let c = insp::Cell { id: egui::Id::unique(("insp", ty as u8)), val: &val, selected: sel == Some(ty), can_edit, editing, title: ty.name() };
+                            if let Some(a) = insp::cell(ui, egui::Rect::from_x_y_ranges(x, rect.y_range()), c) {
+                                act = Some((ty, a));
                             }
                         }
-                        if done {
-                            let text = t.insp_edit.as_ref().map(|e| e.1.clone()).unwrap_or_default();
-                            match inspector::encode(ty, &text, t.insp, &self.table) {
-                                Ok(b) => {
-                                    write = Some(b);
-                                    t.insp_error = None;
-                                }
-                                Err(e) => t.insp_error = Some(format!("{}: {e}", ty.name())),
-                            }
-                            t.insp_edit = None;
-                        } else if cancel {
-                            t.insp_edit = None;
+                    }
+                }
+            }
+            // 정수 = 포인터로도 쓸 수 있다: 부호 없음은 절대, 부호 있음은 상대 오프셋. 고른 정수(없으면 UInt32)로 이동
+            let ptr = sel.filter(|t| t.is_int()).unwrap_or(Ty::UInt32);
+            let target = inspector::decode(ptr, &bytes, Opts { ints_hex: false, ..opts }, table, caret).ok().and_then(|v| v.parse::<i128>().ok()).map(|x| if ptr.is_signed() { caret as i128 + x } else { x });
+            if insp::INTS.iter().any(|&(_, s, u)| shown(s) || shown(u)) {
+                let ok = target.filter(|&x| x >= 0 && x <= len as i128);
+                let text = match ok {
+                    Some(x) => tf!("0x{x:X} 위치로 이동", "Go to 0x{x:X}"),
+                    None => t!("파일 밖을 가리키는 값", "Points outside the file").to_string(),
+                };
+                let rt = RichText::new(text).size(13.0);
+                let accent = ui.visuals().hyperlink_color;
+                let weak = ui.visuals().weak_text_color();
+                ui.add_space(2.0);
+                match ok {
+                    Some(x) => {
+                        let r = ui.add(Button::new(rt.color(accent)).frame_when_inactive(false)).on_hover_text(tf!("{}을(를) {}로 읽은 위치", "{} read as {}", ptr.name(), if ptr.is_signed() { t!("커서에서 떨어진 거리", "a distance from the caret") } else { t!("파일 안의 주소", "an offset in the file") }));
+                        if r.clicked() {
+                            goto = Some(x as u64);
                         }
-                    } else {
-                        ui.horizontal(|ui| {
-                            let (text, color) = match &val {
-                                Ok(v) => (v.clone(), ui.visuals().text_color()),
-                                Err(e) => (format!("({e})"), ui.visuals().weak_text_color()),
-                            };
-                            let r = ui.add(egui::Label::new(RichText::new(text).color(color).monospace()).sense(egui::Sense::click()));
-                            if r.clicked() {
-                                t.insp_sel = Some(ty);
-                            }
-                            if r.double_clicked() && !ty.read_only() && d.can_edit() {
-                                t.insp_edit = Some((ty, val.clone().unwrap_or_default()));
-                            }
-                            r.on_hover_text(if ty.read_only() { t!("읽기 전용", "Read-only") } else { t!("두 번 클릭해서 편집", "Double-click to edit") });
-                            // 정수 = 포인터로도 쓸 수 있다: 부호 없음은 절대, 부호 있음은 상대 오프셋
-                            if ty.is_int() {
-                                if let Ok(v) = &val {
-                                    let parsed = if t.insp.ints_hex {
-                                        let (neg, body) = v.strip_prefix('-').map(|r| (true, r)).unwrap_or((false, v));
-                                        i128::from_str_radix(body, 16).ok().map(|x| if neg { -x } else { x })
-                                    } else {
-                                        v.parse::<i128>().ok()
-                                    };
-                                    if let Some(x) = parsed {
-                                        let target = if ty.is_signed() { caret as i128 + x } else { x };
-                                        if target >= 0 && (target as u64) <= len {
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if ui.small_button(t!("이동", "Go")).on_hover_text(tf!("오프셋 {:X}(으)로 이동", "Go to offset {:X}", target)).clicked() {
-                                                    goto = Some(target as u64);
-                                                }
-                                            });
-                                        }
-                                    }
-                                }
+                    }
+                    None => {
+                        ui.add_enabled(false, Button::new(rt.color(weak)).frame_when_inactive(false));
+                    }
+                }
+            }
+            if insp::grouped(items) {
+                for (title, list) in [(t!("비트와 문자", "Bits and text"), &insp::TEXT[..]), (t!("실수", "Floating point"), &insp::FLOAT[..])] {
+                    if list.iter().any(|&t| shown(t)) {
+                        insp::heading(ui, title);
+                        for &ty in list.iter().filter(|&&t| shown(t)) {
+                            one(ui, edit, &mut act, ty, insp::short_label(ty));
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+                for (title, list) in [(t!("날짜와 시간", "Date and time"), &insp::TIME[..]), (t!("명령어 (x86)", "Instructions (x86)"), &insp::CODE[..]), (t!("그 밖의 형식", "Other types"), &insp::OTHER[..])] {
+                    if list.iter().any(|&t| shown(t)) {
+                        let open = (reveal && sel.is_some_and(|s| list.contains(&s))).then_some(true);
+                        egui::CollapsingHeader::new(RichText::new(title).size(13.0)).id_salt(title).open(open).show_unindented(ui, |ui| {
+                            for &ty in list.iter().filter(|&&t| shown(t)) {
+                                one(ui, edit, &mut act, ty, insp::short_label(ty));
                             }
                         });
                     }
-                    ui.end_row();
                 }
-                // 플러그인 형식
-                let plugins = t.plugins.as_deref().unwrap_or(&[]);
-                for (pi, c) in plugins.iter().enumerate() {
-                    let sel = t.plugin_sel == Some(pi);
-                    if ui.selectable_label(sel, &c.friendly_name).on_hover_text(tf!("플러그인: {}", "Plugin: {}", c.dll)).clicked() {
-                        t.plugin_sel = Some(pi);
-                        t.insp_sel = None;
+            }
+            // 플러그인 형식
+            let plugins = t.plugins.as_deref().unwrap_or(&[]);
+            if !plugins.is_empty() {
+                insp::heading(ui, t!("플러그인", "Plugins"));
+            }
+            for (pi, c) in plugins.iter().enumerate() {
+                let pbytes = d.read_range(caret, (caret + c.max_size as u64).min(len)).unwrap_or_default();
+                let val = c.decode(&pbytes, opts.big_endian, opts.ints_hex);
+                let editing = t.plugin_edit.as_mut().filter(|e| e.0 == pi).map(|e| &mut e.1);
+                let title = tf!("{} (플러그인: {})", "{} (plugin: {})", c.friendly_name, c.dll);
+                let cell = insp::Cell { id: egui::Id::unique(("insp_plugin", pi)), val: &val, selected: t.plugin_sel == Some(pi), can_edit: can_edit && c.can_edit, editing, title: &title };
+                if let Some(a) = insp::row(ui, &c.friendly_name, cell) {
+                    plugin_act = Some((pi, a));
+                }
+            }
+            match act.take() {
+                Some((ty, insp::Act::Select)) => {
+                    t.insp_sel = Some(ty);
+                    t.plugin_sel = None;
+                }
+                Some((ty, insp::Act::Edit)) => t.insp_edit = Some((ty, decode(ty).unwrap_or_default())),
+                Some((ty, insp::Act::Commit(text))) => {
+                    match inspector::encode(ty, &text, opts, table) {
+                        Ok(b) => {
+                            write = Some(b);
+                            t.insp_error = None;
+                        }
+                        Err(e) => t.insp_error = Some(format!("{}: {e}", ty.name())),
                     }
+                    t.insp_edit = None;
+                }
+                Some((_, insp::Act::Cancel)) => t.insp_edit = None,
+                None => {}
+            }
+            match plugin_act.take() {
+                Some((pi, insp::Act::Select)) => {
+                    t.plugin_sel = Some(pi);
+                    t.insp_sel = None;
+                }
+                Some((pi, insp::Act::Edit)) => {
+                    let c = &plugins[pi];
                     let pbytes = d.read_range(caret, (caret + c.max_size as u64).min(len)).unwrap_or_default();
-                    let val = c.decode(&pbytes, t.insp.big_endian, t.insp.ints_hex);
-                    let editing = matches!(&t.plugin_edit, Some((e, _)) if *e == pi);
-                    if editing {
-                        let mut finish = None;
-                        if let Some((_, buf)) = &mut t.plugin_edit {
-                            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY));
-                            if !r.has_focus() && !r.lost_focus() {
-                                r.request_focus();
-                            }
-                            if r.lost_focus() {
-                                finish = Some(ui.input(|i| i.key_pressed(Key::Enter)).then(|| buf.clone()));
-                            }
-                        }
-                        if let Some(f) = finish {
-                            if let Some(text) = f {
-                                match c.encode(&text, t.insp.big_endian, t.insp.ints_hex) {
-                                    Ok(b) => {
-                                        write = Some(b);
-                                        t.insp_error = None;
-                                    }
-                                    Err(e) => t.insp_error = Some(format!("{}: {e}", c.friendly_name)),
-                                }
-                            }
-                            t.plugin_edit = None;
-                        }
-                    } else {
-                        let (text, color) = match &val {
-                            Ok(v) => (v.clone(), ui.visuals().text_color()),
-                            Err(e) => (format!("({e})"), ui.visuals().weak_text_color()),
-                        };
-                        let r = ui.add(egui::Label::new(RichText::new(text).color(color).monospace()).sense(egui::Sense::click()));
-                        if r.clicked() {
-                            t.plugin_sel = Some(pi);
-                        }
-                        if r.double_clicked() && c.can_edit && d.can_edit() {
-                            t.plugin_edit = Some((pi, val.clone().unwrap_or_default()));
-                        }
-                        r.on_hover_text(if c.can_edit { t!("두 번 클릭해서 편집", "Double-click to edit") } else { t!("읽기 전용", "Read-only") });
-                    }
-                    ui.end_row();
+                    t.plugin_edit = Some((pi, c.decode(&pbytes, opts.big_endian, opts.ints_hex).unwrap_or_default()));
                 }
-            });
+                Some((pi, insp::Act::Commit(text))) => {
+                    let c = &plugins[pi];
+                    match c.encode(&text, opts.big_endian, opts.ints_hex) {
+                        Ok(b) => {
+                            write = Some(b);
+                            t.insp_error = None;
+                        }
+                        Err(e) => t.insp_error = Some(format!("{}: {e}", c.friendly_name)),
+                    }
+                    t.plugin_edit = None;
+                }
+                Some((_, insp::Act::Cancel)) => t.plugin_edit = None,
+                None => {}
+            }
             for (f, e) in &t.plugin_errors {
                 ui.colored_label(ui.visuals().warn_fg_color, tf!("플러그인 {f}: {e}", "Plugin {f}: {e}"));
             }
@@ -1210,7 +1245,7 @@ impl App {
             let body = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.min.y + 20.0), rect.max);
             ui.painter().text(header.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, format!("{} {}", if k == fidx { "▶" } else { " " }, title), egui::FontId::proportional(13.0), ui.visuals().text_color());
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("cmp", k)));
-            let acts = hexview::show(&mut child, &mut self.docs[idx], &self.cfg.view, self.cfg.palette(), &self.table, focused && k == fidx);
+            let acts = hexview::show(&mut child, &mut self.docs[idx], &self.cfg.view, self.cfg.palette(), &self.table, focused && k == fidx, None);
             if k == fidx {
                 self.active = idx;
                 out = acts;

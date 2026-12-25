@@ -40,6 +40,15 @@ pub struct Config {
     pub dock_results: String,
     pub dock_sections: String,
     pub dock_structure: String,
+    /// Tint the parts of a recognised file format
+    pub structure_marks: bool,
+    /// The Structure panel is open; for files whose format is not recognised it stays away
+    pub show_structure: bool,
+    /// It shows the fields beside the rows they are in, instead of the table
+    pub structure_notes: bool,
+    pub show_inspector: bool,
+    /// Sizes the user gave the tool panels
+    pub tool_sizes: std::collections::BTreeMap<String, f32>,
     /// Main window's restored rectangle (left, top, right, bottom; Windows placement units) and maximized state
     pub window: Option<[i32; 4]>,
     pub window_max: bool,
@@ -47,7 +56,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { view: ViewSettings::default(), recent: Vec::new(), make_backup: false, confirm_resize: false, dark: false, export: crate::export::Opts::default(), disk_write_warn: true, disk_ro_default: true, ram_fold: true, recent_images: Vec::new(), lang: None, pal_light: Palette::light(), pal_dark: Palette::dark(), font_name: String::new(), insp_items: default_insp_items(), warn_filtered_clip: true, warn_filtered_sel: true, first_maximized: true, multi_instance: false, show_std_toolbar: true, show_fmt_toolbar: false, toolbar_items: String::new(), dock_inspector: "right".into(), dock_results: "bottom".into(), dock_sections: "left".into(), dock_structure: "left".into(), window: None, window_max: false }
+        Self { view: ViewSettings::default(), recent: Vec::new(), make_backup: false, confirm_resize: false, dark: false, export: crate::export::Opts::default(), disk_write_warn: true, disk_ro_default: true, ram_fold: true, recent_images: Vec::new(), lang: None, pal_light: Palette::light(), pal_dark: Palette::dark(), font_name: String::new(), insp_items: default_insp_items(), warn_filtered_clip: true, warn_filtered_sel: true, first_maximized: true, multi_instance: false, show_std_toolbar: true, show_fmt_toolbar: false, toolbar_items: String::new(), dock_inspector: "right".into(), dock_results: "bottom".into(), dock_sections: "left".into(), dock_structure: "right".into(), structure_marks: true, show_structure: true, structure_notes: false, show_inspector: true, tool_sizes: Default::default(), window: None, window_max: false }
     }
 }
 
@@ -172,7 +181,15 @@ impl Config {
         c.dock_inspector = dock("dock_inspector", "right");
         c.dock_results = dock("dock_results", "bottom");
         c.dock_sections = dock("dock_sections", "left");
-        c.dock_structure = dock("dock_structure", "left");
+        // The structure view moved next to the data inspector (new key: the old one was always saved as left)
+        c.dock_structure = dock("structure_dock", "right");
+        c.structure_marks = map.get("structure_marks") != Some(&"0");
+        c.show_structure = map.get("show_structure") != Some(&"0");
+        c.structure_notes = map.get("structure_notes") == Some(&"1");
+        c.show_inspector = map.get("show_inspector") != Some(&"0");
+        if let Some(s) = map.get("tool_sizes") {
+            c.tool_sizes = s.split(',').filter_map(|p| p.split_once(':')).filter_map(|(k, v)| Some((k.to_string(), v.parse::<f32>().ok().filter(|v| (50.0..10_000.0).contains(v))?))).collect();
+        }
         c    }
 
     pub fn save(&self) {
@@ -223,7 +240,9 @@ impl Config {
         s += &format!("warn_filtered_clip={}\nwarn_filtered_sel={}\n", b(self.warn_filtered_clip), b(self.warn_filtered_sel));
         s += &format!("first_maximized={}\nmulti_instance={}\n", b(self.first_maximized), b(self.multi_instance));
         s += &format!("toolbar_standard={}\ntoolbar_view={}\ntoolbar_items={}\n", b(self.show_std_toolbar), b(self.show_fmt_toolbar), self.toolbar_items);
-        s += &format!("dock_inspector={}\ndock_results={}\ndock_sections={}\ndock_structure={}\n", self.dock_inspector, self.dock_results, self.dock_sections, self.dock_structure);
+        s += &format!("dock_inspector={}\ndock_results={}\ndock_sections={}\nstructure_dock={}\nstructure_marks={}\n", self.dock_inspector, self.dock_results, self.dock_sections, self.dock_structure, self.structure_marks as u8);
+        s += &format!("show_structure={}\nstructure_notes={}\nshow_inspector={}\n", self.show_structure as u8, self.structure_notes as u8, self.show_inspector as u8);
+        s += &format!("tool_sizes={}\n", self.tool_sizes.iter().map(|(k, v)| format!("{k}:{v:.0}")).collect::<Vec<_>>().join(","));
         if let Some([l, t, r, bt]) = self.window {
             s += &format!("window={l},{t},{r},{bt}\nwindow_max={}\n", b(self.window_max));
         }

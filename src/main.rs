@@ -99,7 +99,7 @@ fn main() -> eframe::Result {
     }
     extfile::cleanup_stale();
     #[allow(unused_mut)]
-    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1000.0, 700.0]).with_drag_and_drop(true).with_maximized(cfg.window.is_some() && cfg.window_max);
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1000.0, 700.0]).with_min_inner_size([480.0, 360.0]).with_drag_and_drop(true).with_maximized(cfg.window.is_some() && cfg.window_max);
     // Title bar and taskbar icon (the .exe icon comes from build.rs)
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/rhex.png")) {
         viewport = viewport.with_icon(Arc::new(icon));

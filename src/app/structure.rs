@@ -4,6 +4,7 @@
 //! and tried out in the template editor window.
 
 use super::App;
+use crate::hexview::{Marks, Note, Region};
 use crate::template::user::{self, Template, UserTpl};
 use crate::template::{self, Format, Node};
 use egui::{RichText, Sense, TextEdit, TextStyle, Ui};
@@ -36,6 +37,9 @@ struct Cache {
     lang: &'static str,
     detected: Option<Kind>,
     root: Option<Node>,
+    marks: Option<Marks>,
+    /// How long it took to build
+    took: std::time::Duration,
 }
 
 struct Editor {
@@ -46,7 +50,12 @@ struct Editor {
 
 #[derive(Default)]
 pub struct StructureUi {
-    pub show: bool,
+    /// Opened by the user although the format was not recognised
+    forced: bool,
+    /// The panel is next to the hex view, so notes can line up with its rows
+    pub(super) beside: bool,
+    /// Space for the notes, set while the panel is drawn
+    pub(super) notes_rect: Option<egui::Rect>,
     pick: Pick,
     cache: Option<Cache>,
     /// Field being edited: child-index path, text, focus still to be given
@@ -57,9 +66,23 @@ pub struct StructureUi {
     /// Bumped when templates change, so the tree is rebuilt
     generation: u64,
     editor: Option<Editor>,
+    /// Opened groups (child-index paths)
+    open: OpenSet,
+    /// Version waiting to be read again, and since when
+    waiting: Option<(u64, std::time::Instant)>,
+}
+
+/// The opened groups; the first one starts open.
+struct OpenSet(std::collections::HashSet<Vec<usize>>);
+
+impl Default for OpenSet {
+    fn default() -> Self {
+        Self([vec![0]].into())
+    }
 }
 
 enum Act {
+    Toggle(Vec<usize>),
     Select(u64, u64),
     Edit(Vec<usize>, String),
     Commit(Vec<usize>, String),
@@ -69,6 +92,22 @@ enum Act {
 impl StructureUi {
     fn templates(&mut self) -> &[UserTpl] {
         self.user.get_or_insert_with(user::load_all)
+    }
+
+    /// The colours and notes for a document, if its format was recognised.
+    pub(super) fn marks(&self, uid: u64, on: bool) -> Option<&Marks> {
+        self.cache.as_ref().filter(|c| on && c.uid == uid)?.marks.as_ref()
+    }
+
+    /// Where a position is in the file format: "DOS header › e_lfanew".
+    pub(super) fn path_at(&self, uid: u64, off: u64) -> Option<String> {
+        let mut n = self.cache.as_ref().filter(|c| c.uid == uid)?.root.as_ref()?;
+        let mut out: Vec<&str> = Vec::new();
+        while let Some(c) = n.children.iter().find(|c| c.size > 0 && off >= c.off && off - c.off < c.size) {
+            out.push(&c.name);
+            n = c;
+        }
+        (!out.is_empty()).then(|| out.join(" › "))
     }
 
     fn reload(&mut self) {
@@ -106,17 +145,140 @@ impl StructureUi {
 }
 
 impl App {
-    pub(super) fn structure_panel(&mut self, ui: &mut Ui) {
-        let Some(d) = self.docs.get_mut(self.active) else {
-            ui.label(t!("열린 문서가 없습니다.", "No open document."));
-            return;
-        };
+    /// Whether the Structure panel is on screen: it is switched on, and there is something to show or the
+    /// user asked for it.
+    pub(super) fn structure_visible(&self) -> bool {
+        let s = &self.tools.structure;
+        let known = self.docs.get(self.active).is_some_and(|d| s.cache.as_ref().is_some_and(|c| c.uid == d.uid && c.root.is_some()));
+        self.cfg.show_structure && !self.docs.is_empty() && (known || s.forced || s.pick != Pick::Auto)
+    }
+
+    pub(super) fn show_structure(&mut self, on: bool) {
+        self.tools.structure.forced = on;
+        self.cfg.show_structure = on;
+        self.cfg.save();
+    }
+
+    /// Notes need the hex view of this document right beside the panel.
+    pub(super) fn notes_possible(&self) -> bool {
+        self.tools.structure.beside && self.layout == super::WinLayout::Maximized && self.tools.compare.active.is_none()
+    }
+
+    /// True while the panel shows notes beside the rows instead of the table.
+    pub(super) fn notes_on(&self) -> bool {
+        let s = &self.tools.structure;
+        let known = self.docs.get(self.active).is_some_and(|d| s.cache.as_ref().is_some_and(|c| c.uid == d.uid && c.marks.is_some()));
+        self.cfg.structure_notes && known && self.notes_possible()
+    }
+
+    /// The notes: for every row of the hex view the parts and fields that start in it. A click selects one.
+    pub(super) fn structure_rows(&mut self, ui: &mut Ui) {
         let s = &mut self.tools.structure;
+        let Some(rect) = s.notes_rect.take() else { return };
+        let Some(d) = self.docs.get_mut(self.active) else { return };
+        let Some(m) = s.cache.as_ref().filter(|c| c.uid == d.uid).and_then(|c| c.marks.as_ref()) else { return };
+        let g = d.rows;
+        if g.bpr == 0 || g.rh <= 0.0 {
+            return;
+        }
+        let dark = ui.visuals().dark_mode;
+        let t = *crate::theme::tokens(dark);
+        let clip = egui::Rect::from_min_max(egui::pos2(rect.left() - 6.0, g.top), rect.max + egui::vec2(6.0, 3.0));
+        let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("structure_rows").max_rect(clip));
+        ui.set_clip_rect(clip);
+        if ui.rect_contains_pointer(clip) {
+            crate::hexview::wheel(&ui, d, g.rh, g.total.saturating_sub(g.visible));
+        }
+        let map = crate::hexview::RowMap::new(&d.folds, g.bpr);
+        let sel = d.selection();
+        let font = egui::FontId::proportional((self.cfg.view.font_size * 0.92).min(g.rh * 0.7));
+        let mut pick = None;
+        for r in 0..=g.visible {
+            let v = d.top_row + r;
+            if v >= g.total {
+                break;
+            }
+            let crate::hexview::VisRow::Data(row) = map.log(v) else { continue };
+            let (a, b) = (row * g.bpr, (row + 1) * g.bpr);
+            let y = g.top + r as f32 * g.rh;
+            let mut x = rect.left();
+            // 한 조각을 그리고, 자리가 모자라면 말줄임표로 끝낸다
+            let mut put = |ui: &mut Ui, text: &str, col: egui::Color32, gap: f32, id: (u8, usize), range: (u64, u64), tip: &str| -> bool {
+                let left = rect.right() - x;
+                if left < 24.0 {
+                    return false;
+                }
+                let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font.clone(), col);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(left);
+                let gal = ui.painter().layout_job(job);
+                let hit = egui::Rect::from_min_size(egui::pos2(x - 4.0, y + 1.0), egui::vec2(gal.size().x + 8.0, g.rh - 2.0));
+                let resp = ui.interact(hit, egui::Id::unique(("structure_note", id)), Sense::click());
+                let on = sel == Some(range);
+                if on || resp.hovered() {
+                    ui.painter().rect_filled(hit, 4.0, if on { t.accent_bg } else { t.control });
+                }
+                let w = gal.size().x;
+                ui.painter().galley(egui::pos2(x, y + ((g.rh - gal.size().y) / 2.0).round()), gal, col);
+                if resp.clicked() {
+                    pick = Some(range);
+                }
+                resp.on_hover_text(tip);
+                x += w + gap;
+                true
+            };
+            let g0 = m.regions.partition_point(|p| p.off < a);
+            for (n, p) in m.regions.iter().enumerate().skip(g0).take_while(|(_, p)| p.off < b) {
+                let tip = format!("{}\n{}", p.name, p.info);
+                if put(&mut ui, &p.name, crate::theme::region_color(dark, n), 8.0, (0, n), (p.off, p.end), &tip) {
+                    put(&mut ui, &p.info, t.text_weak, 14.0, (1, n), (p.off, p.end), &tip);
+                }
+            }
+            let n0 = m.notes.partition_point(|n| n.off < a);
+            for (i, n) in m.notes.iter().enumerate().skip(n0).take_while(|(_, n)| n.off < b) {
+                if !put(&mut ui, &n.text, t.text, 14.0, (2, i), (n.off, n.off + n.size), &n.text) {
+                    break;
+                }
+            }
+        }
+        if let Some((a, b)) = pick {
+            select_field(d, a, b);
+        }
+    }
+
+    /// Rebuilds the tree when the document, the chosen format or the language changed. Runs while the
+    /// Structure panel is open, and for the colours and notes in the hex view when they are on.
+    pub(super) fn refresh_structure(&mut self) {
+        let Some(d) = self.docs.get_mut(self.active) else { return };
+        let s = &mut self.tools.structure;
+        // 디스크와 메모리는 사용자가 패널을 직접 열었을 때만 읽는다
+        let device = d.buf.source.sector_size().is_some() || !d.buf.source.regions().is_empty();
+        if !(self.cfg.show_structure || self.cfg.structure_marks) || device && !s.forced {
+            return;
+        }
+        if s.edit.is_none() {
+            // 분석이 오래 걸리는 파일은 입력이 멈춘 뒤에 다시 읽는다
+            if let Some(c) = s.cache.as_ref().filter(|c| c.uid == d.uid && c.version != d.buf.version() && c.took.as_millis() > 15) {
+                let v = d.buf.version();
+                match s.waiting {
+                    Some((w, t)) if w == v => {
+                        if t.elapsed().as_millis() < 400 {
+                            return;
+                        }
+                    }
+                    _ => {
+                        let _ = c;
+                        s.waiting = Some((v, std::time::Instant::now()));
+                        return;
+                    }
+                }
+            }
+        }
         s.templates();
         let lang = t!("ko", "en");
         let version = d.buf.version();
         let fresh = s.cache.as_ref().is_some_and(|c| c.uid == d.uid && c.version == version && c.len == d.len() && c.pick == s.pick && c.generation == s.generation && c.lang == lang);
         if !fresh {
+            let started = std::time::Instant::now();
             let detected = Format::detect(d).map(Kind::Builtin).or_else(|| {
                 let ext = d.path.as_ref().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_string());
                 let head = template::Src::read(d, 0, 64);
@@ -139,8 +301,16 @@ impl App {
                 s.edit = None;
                 s.error = None;
             }
-            s.cache = Some(Cache { uid: d.uid, version, len: d.len(), pick: s.pick, generation: s.generation, lang, detected, root });
+            s.cache = Some(Cache { uid: d.uid, version, len: d.len(), pick: s.pick, generation: s.generation, lang, detected, marks: root.as_ref().map(marks_of), root, took: started.elapsed() });
         }
+    }
+
+    pub(super) fn structure_panel(&mut self, ui: &mut Ui) {
+        let Some(d) = self.docs.get_mut(self.active) else {
+            ui.label(t!("열린 문서가 없습니다.", "No open document."));
+            return;
+        };
+        let s = &mut self.tools.structure;
 
         // 형식 고르기
         let detected = s.cache.as_ref().and_then(|c| c.detected);
@@ -239,19 +409,34 @@ impl App {
         let sel = d.selection();
         let can_edit = d.can_edit();
         let mut act = None;
-        let edit = &mut s.edit;
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            let mut path = Vec::new();
-            draw(ui, root, &mut path, sel, can_edit, edit, &mut act);
+        let marks = s.cache.as_ref().and_then(|c| c.marks.as_ref()).filter(|_| self.cfg.structure_marks);
+        // 맨 위 묶음(파일 전체)은 위의 형식 이름과 같으므로 줄 대신 설명 한 줄로
+        let mut lines = Vec::new();
+        if root.children.is_empty() {
+            lines.push(Line { path: Vec::new(), depth: 0, n: root });
+        } else {
+            if !root.value.is_empty() {
+                let col = if root.bad && root.children.iter().all(|c| !c.bad) { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
+                ui.add(egui::Label::new(RichText::new(&root.value).size(12.5).color(col)).truncate());
+            }
+            flatten(root, &mut Vec::new(), &s.open.0, &mut lines);
+        }
+        let digits = format!("{:X}", d.len()).len().max(4);
+        let (open, edit) = (&s.open.0, &mut s.edit);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, lines.len(), |ui, range| {
+            for l in &lines[range] {
+                let color = marks.filter(|_| l.depth == 0).and_then(|m| m.regions.iter().position(|g| g.off == l.n.off && l.n.size > 0));
+                row(ui, l, color, digits, open.contains(&l.path), sel, can_edit, edit, &mut act);
+            }
         });
         match act {
             Some(Act::Select(a, b)) => {
-                d.select(a, b.min(d.len()));
+                select_field(d, a, b);
             }
             Some(Act::Edit(path, text)) => {
                 if let Some(n) = root.at(&path) {
-                    d.select(n.off, (n.off + n.size).min(d.len()));
+                    select_field(d, n.off, n.off + n.size);
                 }
                 s.edit = Some((path, text, true));
                 s.error = None;
@@ -269,6 +454,11 @@ impl App {
                 s.edit = None;
             }
             Some(Act::Cancel) => s.edit = None,
+            Some(Act::Toggle(path)) => {
+                if !s.open.0.remove(&path) {
+                    s.open.0.insert(path);
+                }
+            }
             None => {}
         }
     }
@@ -328,7 +518,8 @@ impl App {
                         s.draft = Some(t);
                         s.pick = Pick::Use(Kind::Draft);
                         s.generation += 1;
-                        s.show = true;
+                        s.forced = true;
+                        self.cfg.show_structure = true;
                     }
                 }
                 Err((line, e)) => ed.status = Err(tf!("✗ {line}번째 줄: {e}", "✗ line {line}: {e}")),
@@ -362,98 +553,182 @@ impl App {
     }
 }
 
-fn draw(ui: &mut Ui, n: &Node, path: &mut Vec<usize>, sel: Option<(u64, u64)>, can_edit: bool, edit: &mut Option<(Vec<usize>, String, bool)>, act: &mut Option<Act>) {
-    let selected = n.size > 0 && sel == Some((n.off, n.off + n.size));
-    if n.children.is_empty() {
-        ui.horizontal(|ui| {
-            ui.add_space(ui.spacing().indent);
-            row(ui, n, path, selected, can_edit, edit, act);
-        });
-    } else {
-        let id = ui.make_persistent_id(("structure_node", path.clone()));
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, path.is_empty())
-            .show_header(ui, |ui| row(ui, n, path, selected, can_edit, edit, act))
-            .body(|ui| {
-                for (i, c) in n.children.iter().enumerate() {
-                    path.push(i);
-                    draw(ui, c, path, sel, can_edit, edit, act);
-                    path.pop();
-                }
-            });
+const ROW_H: f32 = 24.0;
+
+/// Selects a field with the caret at its start, so the data inspector shows the value of the field.
+fn select_field(d: &mut crate::document::Document, start: u64, end: u64) {
+    d.select(start, end.min(d.len()));
+    if let Some((s, e)) = d.selection() {
+        d.anchor = Some(e);
+        d.caret = s;
     }
 }
 
-fn row(ui: &mut Ui, n: &Node, path: &[usize], selected: bool, can_edit: bool, edit: &mut Option<(Vec<usize>, String, bool)>, act: &mut Option<Act>) {
-    let vis = ui.visuals().clone();
-    let bad = vis.error_fg_color;
-    // 줄 배경 자리 (선택/마우스 올림) — 글자 뒤에 그리려고 먼저 잡아 둔다
-    let bg = ui.painter().add(egui::Shape::Noop);
-    let start_x = ui.cursor().min.x;
-    let mut name = RichText::new(&n.name);
-    if n.bad {
-        name = name.color(bad);
-    } else if selected {
-        name = name.color(vis.strong_text_color());
+/// A visible line of the tree.
+struct Line<'a> {
+    path: Vec<usize>,
+    depth: usize,
+    n: &'a Node,
+}
+
+fn flatten<'a>(n: &'a Node, path: &mut Vec<usize>, open: &std::collections::HashSet<Vec<usize>>, out: &mut Vec<Line<'a>>) {
+    for (i, c) in n.children.iter().enumerate() {
+        path.push(i);
+        out.push(Line { path: path.clone(), depth: path.len() - 1, n: c });
+        if !c.children.is_empty() && open.contains(path) {
+            flatten(c, path, open, out);
+        }
+        path.pop();
     }
-    ui.add(egui::Label::new(name).selectable(false));
-    let editable = n.num.is_some() && can_edit;
-    let editing = matches!(edit, Some((p, _, _)) if p.as_slice() == path);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.add_space(6.0);
-        match edit {
-            Some((p, text, focus)) if p.as_slice() == path => {
-                let mut out = TextEdit::singleline(text).desired_width(140.0).font(TextStyle::Monospace).show(ui);
-                if *focus {
-                    // 처음에는 전체를 선택해 두어 바로 새 값을 칠 수 있게
-                    out.response.request_focus();
-                    out.state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::select_all(&out.galley)));
-                    out.state.store(ui.ctx(), out.response.id);
-                    *focus = false;
-                }
-                let te = out.response;
-                if te.lost_focus() {
-                    *act = Some(if ui.input(|i| i.key_pressed(egui::Key::Enter)) { Act::Commit(path.to_vec(), text.clone()) } else { Act::Cancel });
-                }
-            }
-            _ => {
-                // 값이 없는 묶음은 크기를 보여 준다
-                let (text, weak) = if !n.value.is_empty() {
-                    (n.value.clone(), false)
-                } else if n.size > 0 {
-                    (template::size_text(n.size), true)
-                } else {
-                    (String::new(), true)
-                };
-                if !text.is_empty() {
-                    let col = if n.bad { bad } else if weak { vis.weak_text_color() } else { vis.text_color() };
-                    ui.add(egui::Label::new(RichText::new(text).monospace().color(col)).selectable(false).truncate());
-                }
+}
+
+/// The parts of the format to tint, and the fields worth a note beside their row.
+fn marks_of(root: &Node) -> Marks {
+    let mut parts: Vec<&Node> = root.children.iter().filter(|c| c.size > 0).collect();
+    parts.sort_by_key(|c| c.off);
+    let mut m = Marks::default();
+    for c in parts {
+        // 겹치는 부분은 앞의 것만
+        if m.regions.last().is_none_or(|p| c.off >= p.end) {
+            let size = template::size_text(c.size);
+            let info = if c.children.is_empty() || c.value.is_empty() { size } else { format!("{}, {size}", c.value) };
+            m.regions.push(Region { off: c.off, end: c.off.saturating_add(c.size), name: c.name.clone(), info });
+        }
+    }
+    fn walk(n: &Node, out: &mut Vec<Note>) {
+        for c in &n.children {
+            // 작은 묶음(예: 데이터 디렉터리 한 칸)은 안의 값보다 묶음 이름이 쓸모 있다
+            if !c.children.is_empty() && (c.value.is_empty() || c.size > 16) {
+                walk(c, out);
+            } else if c.size > 0 && !matches!(c.value.as_str(), "" | "0" | "0x0" | "-") {
+                out.push(Note { off: c.off, size: c.size, text: format!("{} = {}", c.name, c.value) });
             }
         }
-    });
-    let rect = egui::Rect::from_x_y_ranges(start_x..=ui.clip_rect().max.x, ui.min_rect().y_range());
-    let full = egui::Rect::from_x_y_ranges(ui.clip_rect().min.x..=ui.clip_rect().max.x, rect.y_range().expand(1.0));
-    if editing {
-        ui.painter().set(bg, egui::Shape::rect_filled(full, 0.0, vis.selection.bg_fill));
+    }
+    for c in &root.children {
+        walk(c, &mut m.notes);
+    }
+    m.notes.sort_by_key(|n| n.off);
+    m
+}
+
+/// One line: offset, name, value. A click selects the bytes, a double-click edits a number.
+#[allow(clippy::too_many_arguments)]
+fn row(ui: &mut Ui, l: &Line, color: Option<usize>, digits: usize, open: bool, sel: Option<(u64, u64)>, can_edit: bool, edit: &mut Option<(Vec<usize>, String, bool)>, act: &mut Option<Act>) {
+    let n = l.n;
+    let vis = ui.visuals().clone();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::hover());
+    let r = ui.interact(rect, egui::Id::unique(("structure_row", &l.path)), Sense::click());
+    let selected = n.size > 0 && sel == Some((n.off, n.off + n.size));
+    let p = ui.painter().clone();
+    let band = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), rect.y_range());
+    if selected || r.hovered() {
+        p.rect_filled(band, 0.0, if selected { vis.selection.bg_fill } else { vis.widgets.hovered.weak_bg_fill });
+    }
+    let mono = egui::FontId::monospace(12.0);
+    let (weak, text) = (vis.weak_text_color(), if n.bad { vis.error_fg_color } else { vis.text_color() });
+    let mid = rect.center().y;
+    let mut x = rect.left();
+    // 폭이 넉넉하면 맨 앞에 위치
+    if rect.width() >= 300.0 {
+        let w = p.layout_no_wrap("0".repeat(digits), mono.clone(), weak).size().x;
+        if n.size > 0 {
+            p.text(egui::pos2(x, mid), egui::Align2::LEFT_CENTER, format!("{:0digits$X}", n.off), mono.clone(), weak);
+        }
+        x += w + 10.0;
+    }
+    x += l.depth as f32 * 14.0;
+    let group = !n.children.is_empty();
+    if group {
+        let icons = egui::FontId::new(9.0, egui::FontFamily::Name("icons".into()));
+        p.text(egui::pos2(x + 6.0, mid), egui::Align2::CENTER_CENTER, if open { "\u{E70D}" } else { "\u{E76C}" }, icons, weak);
+    }
+    let arrow_end = x + 14.0;
+    x = arrow_end + 2.0;
+    if let Some(c) = color {
+        p.rect_filled(egui::Rect::from_center_size(egui::pos2(x + 4.0, mid), egui::vec2(8.0, 8.0)), 2.0, crate::theme::region_color(vis.dark_mode, c));
+        x += 15.0;
+    }
+    let galley = |s: String, font: egui::FontId, col: egui::Color32, w: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(s, font, col);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(w.max(0.0));
+        p.layout_job(job)
+    };
+    let right = rect.right() - 8.0;
+    // 값이 없는 묶음은 크기를 보여 준다
+    let (value, vcol) = if !n.value.is_empty() { (n.value.clone(), text) } else if n.size > 0 { (template::size_text(n.size), weak) } else { (String::new(), weak) };
+    // 이름은 자리의 60%까지, 나머지는 값
+    let space = right - x;
+    let vfull = galley(value.clone(), mono.clone(), vcol, f32::INFINITY).size().x;
+    let name = galley(n.name.clone(), egui::FontId::proportional(13.0), text, if vfull > 0.0 { (space - vfull - 12.0).max(space * 0.6) } else { space });
+    let name_w = name.size().x;
+    p.galley(egui::pos2(x, mid - name.size().y / 2.0), name, text);
+
+    if let Some((_, buf, focus)) = edit.as_mut().filter(|e| e.0 == l.path) {
+        let er = egui::Rect::from_min_max(egui::pos2((right - 160.0).max(x), rect.top() + 1.0), egui::pos2(right, rect.bottom() - 1.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("structure_edit").max_rect(er));
+        let mut out = TextEdit::singleline(buf).desired_width(er.width()).font(TextStyle::Monospace).show(&mut child);
+        if *focus {
+            // 처음에는 전체를 선택해 두어 바로 새 값을 칠 수 있게
+            out.response.request_focus();
+            out.state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::select_all(&out.galley)));
+            out.state.store(ui.ctx(), out.response.id);
+            *focus = false;
+        }
+        if out.response.lost_focus() {
+            *act = Some(if ui.input(|i| i.key_pressed(egui::Key::Enter)) { Act::Commit(l.path.clone(), buf.clone()) } else { Act::Cancel });
+        }
         return;
     }
-    let r = ui.interact(rect, ui.make_persistent_id(("structure_row", path)), Sense::click());
-    let fill = if selected {
-        Some(vis.selection.bg_fill)
-    } else if r.hovered() {
-        Some(vis.widgets.hovered.weak_bg_fill)
-    } else {
-        None
-    };
-    if let Some(f) = fill {
-        ui.painter().set(bg, egui::Shape::rect_filled(full, 0.0, f));
+    let vw = right - x - name_w - 12.0;
+    let v = galley(value.clone(), mono, vcol, vw);
+    p.galley(egui::pos2(right - v.size().x, mid - v.size().y / 2.0), v, vcol);
+
+    let editable = n.num.is_some() && can_edit;
+    if r.double_clicked() && editable {
+        *act = Some(Act::Edit(l.path.clone(), n.edit_text()));
+    } else if r.clicked() {
+        let on_arrow = r.interact_pointer_pos().is_some_and(|q| q.x < arrow_end);
+        *act = if group && (on_arrow || n.size == 0 || r.double_clicked()) {
+            Some(Act::Toggle(l.path.clone()))
+        } else {
+            (n.size > 0).then(|| Act::Select(n.off, n.off + n.size))
+        };
     }
-    let r = if n.size > 0 { r.on_hover_text(tf!("위치 0x{:X}, 크기 {}", "Offset 0x{:X}, size {}", n.off, template::size_text(n.size))) } else { r };
-    let r = if editable { r.on_hover_text(t!("두 번 눌러 값 고치기", "Double-click to edit")) } else { r };
-    if r.clicked() && n.size > 0 {
-        *act = Some(Act::Select(n.off, n.off + n.size));
-    }
-    if editable && r.double_clicked() {
-        *act = Some(Act::Edit(path.to_vec(), n.edit_text()));
+    r.on_hover_ui(|ui| {
+        ui.label(RichText::new(&n.name).strong());
+        if !n.value.is_empty() {
+            ui.label(RichText::new(&n.value).monospace());
+        }
+        if n.size > 0 {
+            ui.weak(tf!("위치 0x{:X}, 크기 {}", "Offset 0x{:X}, size {}", n.off, template::size_text(n.size)));
+        }
+        if editable {
+            ui.weak(t!("두 번 눌러 값 고치기", "Double-click to edit"));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_skip_overlaps_and_zero_fields() {
+        let mut root = Node::group("file", 0, 100);
+        let mut head = Node::group("head", 0, 16);
+        head.push(Node::leaf("b", 8, 4, "0"));
+        head.push(Node::leaf("a", 4, 4, "7"));
+        head.push(Node::leaf("m", 0, 4, "\"MZ\""));
+        let mut dir = Node::group("Import", 48, 8).with_value("RVA 0x10");
+        dir.push(Node::leaf("VirtualAddress", 48, 4, "0x10"));
+        head.push(dir);
+        root.push(Node::group("late", 40, u64::MAX));
+        root.push(head);
+        root.push(Node::group("inside", 8, 4));
+        root.push(Node::group("empty", 60, 0));
+        let m = marks_of(&root);
+        assert_eq!(m.regions.iter().map(|r| (r.off, r.end)).collect::<Vec<_>>(), [(0, 16), (40, u64::MAX)]);
+        assert_eq!(m.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["m = \"MZ\"", "a = 7", "Import = RVA 0x10"]);
     }
 }
