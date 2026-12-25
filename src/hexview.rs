@@ -147,6 +147,12 @@ impl Roomy {
     }
 }
 
+/// Width of the content without the extra spacing, for several views side by side.
+pub fn compact_width(ui: &Ui, len: u64, view: &ViewSettings) -> f32 {
+    let cw = ui.fonts_mut(|f| f.glyph_width(&FontId::monospace(view.font_size), '0'));
+    (content_width(cw, offset_digits(view.offset_base, len), view.bytes_per_row.max(1), view.group.max(1), view.mode) + SB_W).ceil()
+}
+
 /// Mouse wheel over the rows (also over the notes beside them).
 pub fn wheel(ui: &Ui, doc: &mut Document, rh: f32, max_top: u64) {
     let dy = ui.input(|i| i.smooth_scroll_delta.y);

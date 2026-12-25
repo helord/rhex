@@ -21,11 +21,12 @@ enum Step {
     Wait,
     Input(Vec<egui::Event>),
     Size(egui::Vec2),
+    Scene(String),
     Shot(std::path::PathBuf),
 }
 
 /// RHEX_SHOT_SCRIPT: commands separated by `;`: `click X Y`, `dbl X Y`, `drag X Y X2 Y2`, `text ABC`,
-/// `key Enter`, `ctrl Z`, `size W H`, `wait N`, `shot FILE`.
+/// `wheel X Y DY`, `scene NAME` (another RHEX_SHOT), `key Enter`, `ctrl Z`, `size W H`, `wait N`, `shot FILE`.
 fn parse_script(s: &str) -> std::collections::VecDeque<Step> {
     use egui::{Event, Key, Modifiers, PointerButton};
     let mut out = std::collections::VecDeque::new();
@@ -53,6 +54,13 @@ fn parse_script(s: &str) -> std::collections::VecDeque<Step> {
                 }
                 out.push_back(Step::Input(vec![press(b, false)]));
             }
+            ("wheel", &[x, y, dy]) => {
+                out.push_back(Step::Input(vec![Event::PointerMoved(egui::pos2(x, y))]));
+                out.push_back(Step::Wait);
+                out.push_back(Step::Input(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE }]));
+                (0..20).for_each(|_| out.push_back(Step::Wait));
+            }
+            ("scene", _) => out.push_back(Step::Scene(arg.into())),
             ("size", &[w, h]) => out.push_back(Step::Size(egui::vec2(w, h))),
             ("wait", &[n]) => (0..n as usize).for_each(|_| out.push_back(Step::Wait)),
             ("text", _) => out.push_back(Step::Input(vec![Event::Text(arg.to_string())])),
@@ -280,6 +288,11 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(*v));
                     s.script.pop_front();
                     std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                Some(Step::Scene(n)) => {
+                    let n = n.clone();
+                    s.script.pop_front();
+                    self.shot_open(&n);
                 }
                 Some(Step::Shot(p)) => {
                     let p = p.clone();

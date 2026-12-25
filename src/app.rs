@@ -1735,7 +1735,15 @@ impl eframe::App for App {
         self.refresh_structure();
         // 헥스 화면이 필요한 폭을 먼저 잡고 나머지를 패널이 나눠 쓴다
         let full_w = ui.available_width();
+        // 나란히 놓인 두 화면(비교, 창 두 개)은 둘 다 텍스트 열까지 보여야 한다
+        let comparing = self.tools.compare.active.is_some();
+        let two = if comparing { !self.tools.compare.vertical } else { self.layout == WinLayout::TileVertical && self.docs.len() == 2 };
         let hex_w = match self.docs.get(self.active) {
+            Some(_) if two => {
+                let widest = self.docs.iter().map(|d| hexview::compact_width(ui, d.len(), &self.cfg.view)).fold(0.0, f32::max);
+                let need = 2.0 * widest + 10.0;
+                if self.cfg.view.fit_to_window { full_w * 0.5 } else { need.min(full_w) }
+            }
             Some(d) if self.layout == WinLayout::Maximized && self.tools.compare.active.is_none() => {
                 let v = &self.cfg.view;
                 let w = hexview::natural_width(ui, d.len(), v, v.bytes_per_row);
