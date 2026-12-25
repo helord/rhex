@@ -279,7 +279,7 @@ impl App {
     // ── 디스크 이미지 ─────────────────────────────
 
     pub(super) fn open_image_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().set_title(t!("디스크 이미지 열기", "Open disk image")).add_filter(t!("디스크 이미지", "Disk images"), &["img", "ima", "iso", "bin", "dd", "raw", "vhd"]).add_filter(t!("모든 파일", "All files"), &["*"]).pick_file() {
+        if let Some(p) = crate::filedlg::new().set_title(t!("디스크 이미지 열기", "Open disk image")).add_filter(t!("디스크 이미지", "Disk images"), &["img", "ima", "iso", "bin", "dd", "raw", "vhd"]).add_filter(t!("모든 파일", "All files"), &["*"]).pick_file() {
             let s = &mut self.tools.dev.sector;
             s.path = Some(p);
             s.open = true;
@@ -598,13 +598,43 @@ impl App {
         let h = ui.text_style_height(&egui::TextStyle::Monospace) + 6.0;
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut jump = None;
+        // Columns as wide as their widest text: the names are not in the fixed-width font
+        // everywhere (Korean), so padding with spaces would not line them up
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let cells = |r: &ram::Region| [format!("{:012X}", r.base), human_size(r.size), r.kind_name().to_string(), r.protect_name(), r.state_name().to_string(), r.module.clone()];
+        let width = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE).size().x;
+        let mut widths = [width("000000000000"), width("1023.9 MB"), 0.0, 0.0, 0.0, 0.0];
+        // Few different texts among many rows: each is measured once
+        let mut names = std::collections::HashSet::new();
+        let mut protects = std::collections::HashSet::new();
+        for r in &rows {
+            for (k, s) in [(2, r.kind_name()), (4, r.state_name()), (5, r.module.as_str())] {
+                if names.insert((k, s)) {
+                    widths[k] = widths[k].max(width(s));
+                }
+            }
+            if protects.insert((r.state, r.protect)) {
+                widths[3] = widths[3].max(width(&r.protect_name()));
+            }
+        }
+        const GAP: f32 = 12.0;
+        const PAD: f32 = 6.0;
+        let total = widths.iter().sum::<f32>() + GAP * 5.0 + PAD * 2.0;
         egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, h, rows.len(), |ui, range| {
             for r in &rows[range] {
                 let inside = caret >= r.base && caret < r.base + r.size;
-                let line = format!("{:012X} {:>10} {:<4} {:<7} {:<6} {}", r.base, human_size(r.size), r.kind_name(), r.protect_name(), r.state_name(), r.module);
-                let text = RichText::new(line).monospace().color(if r.readable() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() });
-                let w = ui.available_width().max(440.0);
-                if ui.add_sized([w, h], egui::Button::selectable(inside, text).wrap_mode(egui::TextWrapMode::Extend)).clicked() {
+                let color = if r.readable() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+                let resp = ui.add_sized([ui.available_width().max(total), h], egui::Button::selectable(inside, RichText::new(" ").monospace()));
+                let text = cells(r);
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, inside, text.join(" ")));
+                let mut x = resp.rect.left() + PAD;
+                for (k, s) in text.iter().enumerate() {
+                    // The size is a number: right-aligned
+                    let (at, align) = if k == 1 { (x + widths[k], egui::Align2::RIGHT_CENTER) } else { (x, egui::Align2::LEFT_CENTER) };
+                    ui.painter().text(egui::pos2(at, resp.rect.center().y), align, s, font.clone(), color);
+                    x += widths[k] + GAP;
+                }
+                if resp.clicked() {
                     jump = Some(r.base);
                 }
             }
@@ -657,7 +687,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(file).desired_width(340.0));
                         if ui.button(t!("찾아보기...", "Browse...")).clicked() {
-                            let dlg = rfd::FileDialog::new().add_filter(t!("디스크 이미지", "Disk images"), &["img", "iso", "bin", "dd", "raw"]).add_filter(t!("모든 파일", "All files"), &["*"]);
+                            let dlg = crate::filedlg::new().add_filter(t!("디스크 이미지", "Disk images"), &["img", "iso", "bin", "dd", "raw"]).add_filter(t!("모든 파일", "All files"), &["*"]);
                             let p = if k == 0 { dlg.pick_file() } else { dlg.save_file() };
                             if let Some(p) = p {
                                 *file = p.display().to_string();

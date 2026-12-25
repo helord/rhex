@@ -12,6 +12,7 @@ mod document;
 mod encoding;
 mod export;
 mod extfile;
+mod filedlg;
 mod fileops;
 mod outfile;
 mod instance;

@@ -1672,7 +1672,7 @@ impl App {
         });
         self.tools.compare.open &= open && !cancel;
         if let Some(k) = browse {
-            if let Some(p) = rfd::FileDialog::new().set_title(t!("비교할 파일", "File to compare")).pick_file() {
+            if let Some(p) = crate::filedlg::new().set_title(t!("비교할 파일", "File to compare")).pick_file() {
                 let before = self.active;
                 self.open_path(p);
                 let idx = self.active;

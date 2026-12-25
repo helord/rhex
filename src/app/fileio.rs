@@ -74,7 +74,7 @@ impl App {
     // ── 가져오기 ──────────────────────────────────
 
     pub(super) fn import_file(&mut self, fmt: ImportFormat) {
-        let Some(p) = rfd::FileDialog::new().set_title(tf!("{} 가져오기", "Import {}", fmt.label())).add_filter(fmt.label(), fmt.extensions()).add_filter(t!("모든 파일", "All files"), &["*"]).pick_file() else {
+        let Some(p) = crate::filedlg::new().set_title(tf!("{} 가져오기", "Import {}", fmt.label())).add_filter(fmt.label(), fmt.extensions()).add_filter(t!("모든 파일", "All files"), &["*"]).pick_file() else {
             return;
         };
         let text = match std::fs::read(&p) {
@@ -130,7 +130,7 @@ impl App {
         }
         let (fname, exts) = fmt.filter();
         let stem = d.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
-        let Some(path) = rfd::FileDialog::new().set_title(tf!("{} (으)로 내보내기", "Export as {}", fmt.label())).add_filter(fname, exts).set_file_name(format!("{stem}.{}", exts[0])).save_file() else {
+        let Some(path) = crate::filedlg::new().set_title(tf!("{} (으)로 내보내기", "Export as {}", fmt.label())).add_filter(fname, exts).set_file_name(format!("{stem}.{}", exts[0])).save_file() else {
             return;
         };
         self.export_to_path(fmt, path);
@@ -316,7 +316,7 @@ impl App {
             crate::theme::form(ui, "split_form", |ui| {
                 crate::theme::label(ui, t!("원본 파일", "Source"));
                 if crate::theme::path_field(ui, &mut s.src, 340.0) {
-                    if let Some(p) = rfd::FileDialog::new().set_title(t!("분할할 파일", "File to split")).pick_file() {
+                    if let Some(p) = crate::filedlg::new().set_title(t!("분할할 파일", "File to split")).pick_file() {
                         s.src = p.display().to_string();
                         s.base = s.src.clone();
                     }
@@ -324,7 +324,7 @@ impl App {
                 ui.end_row();
                 crate::theme::label(ui, t!("저장 이름", "Output"));
                 if crate::theme::path_field(ui, &mut s.base, 340.0) {
-                    if let Some(p) = rfd::FileDialog::new().set_title(t!("부분 파일 이름", "Part file name")).save_file() {
+                    if let Some(p) = crate::filedlg::new().set_title(t!("부분 파일 이름", "Part file name")).save_file() {
                         s.base = p.display().to_string();
                     }
                 }
@@ -418,7 +418,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.style_mut().spacing.button_padding = egui::vec2(10.0, 4.0);
                     if ui.add(crate::theme::secondary(t!("추가...", "Add..."))).clicked() {
-                        if let Some(ps) = rfd::FileDialog::new().set_title(t!("파일 추가", "Add files")).pick_files() {
+                        if let Some(ps) = crate::filedlg::new().set_title(t!("파일 추가", "Add files")).pick_files() {
                             c.files.extend(ps);
                         }
                     }
@@ -447,7 +447,7 @@ impl App {
             crate::theme::form(ui, "concat_form", |ui| {
                 crate::theme::label(ui, t!("저장할 파일", "Output"));
                 if crate::theme::path_field(ui, &mut c.out, 340.0) {
-                    if let Some(p) = rfd::FileDialog::new().set_title(t!("출력 파일 선택", "Choose output file")).save_file() {
+                    if let Some(p) = crate::filedlg::new().set_title(t!("출력 파일 선택", "Choose output file")).save_file() {
                         c.out = p.display().to_string();
                     }
                 }
@@ -517,7 +517,7 @@ impl App {
                 crate::theme::note(ui, t!("아래 단추로 지울 파일을 고르세요.", "Choose the files to delete with the button below."));
             }
             if ui.add(crate::theme::secondary(t!("파일 추가...", "Add files..."))).clicked() {
-                if let Some(ps) = rfd::FileDialog::new().set_title(t!("파일 삭제 (변경 불가능)", "Files to delete (cannot be undone)")).pick_files() {
+                if let Some(ps) = crate::filedlg::new().set_title(t!("파일 삭제 (변경 불가능)", "Files to delete (cannot be undone)")).pick_files() {
                     for p in ps {
                         if !s.files.contains(&p) {
                             s.files.push(p);

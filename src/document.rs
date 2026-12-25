@@ -990,6 +990,71 @@ mod tests {
         assert_eq!(d.folds, vec![(0, 0x100), (0x102, 0x200), (0x201, 0x400)]);
     }
 
+    /// Process memory is 128 TB long: saving after undoing past a save must touch only the edited
+    /// bytes. (1.1.1 copied the whole address space to a temporary file first.)
+    #[test]
+    fn device_save_after_undo_past_save() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Log {
+            bytes: std::collections::HashMap<u64, u8>,
+            read: u64,
+            written: Vec<(u64, usize)>,
+        }
+        struct Huge(Arc<Mutex<Log>>);
+        impl DataSource for Huge {
+            fn len(&self) -> u64 {
+                1 << 47
+            }
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                let mut l = self.0.lock().unwrap();
+                l.read += buf.len() as u64;
+                assert!(l.read < 1 << 20, "reads far more than was edited");
+                for (k, b) in buf.iter_mut().enumerate() {
+                    *b = l.bytes.get(&(offset + k as u64)).copied().unwrap_or(0x11);
+                }
+                Ok(buf.len())
+            }
+            fn unreadable(&mut self, _offset: u64, out: &mut [bool]) {
+                out.fill(true);
+            }
+            fn fixed_size(&self) -> bool {
+                true
+            }
+            fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+                let mut l = self.0.lock().unwrap();
+                l.written.push((offset, data.len()));
+                for (k, b) in data.iter().enumerate() {
+                    l.bytes.insert(offset + k as u64, *b);
+                }
+                Ok(())
+            }
+        }
+        let log = Arc::new(Mutex::new(Log::default()));
+        let mut d = Document::open_device(Box::new(Huge(log.clone())), "x".into(), "x".into());
+        let at = 0x1BD_9518_94B0u64;
+        let step = |d: &mut Document, want: &[u8]| {
+            log.lock().unwrap().written.clear();
+            d.save_device().unwrap();
+            assert!(!d.is_modified());
+            assert_eq!(log.lock().unwrap().written, vec![(at, 8)]);
+            assert_eq!(d.read_range(at, at + 8).unwrap(), want);
+        };
+        d.overwrite_range(at, b"ABCDEFGH");
+        step(&mut d, b"ABCDEFGH");
+        d.undo();
+        assert!(d.is_modified());
+        // Bytes that cannot be read still show as such; those kept from before the save do not
+        let mut un = [false; 10];
+        d.buf.unreadable_mask(at - 1, &mut un);
+        assert_eq!(un, [true, false, false, false, false, false, false, false, false, true]);
+        step(&mut d, &[0x11; 8]);
+        d.redo();
+        step(&mut d, b"ABCDEFGH");
+        d.undo();
+        step(&mut d, &[0x11; 8]);
+    }
+
     #[test]
     fn nibble_typing_then_text_then_undo() {
         let (mut d, p) = doc_with(&[0xAB, 0x65, 0x6C, 0x6C], "rhex_t1.bin");

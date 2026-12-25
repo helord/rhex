@@ -755,6 +755,32 @@ mod tests {
         }
         println!("2. 문서 저장 OK");
 
+        // 3. Save, undo past the save, save again: only those bytes may be written, not the whole
+        // disk, and the bytes on the disk follow each step
+        {
+            let on_disk = |at: u64| {
+                let mut b = [0u8; 7];
+                DiskSource::open(&path, true).unwrap().read_at(at, &mut b).unwrap();
+                b
+            };
+            let before = on_disk(0x900);
+            let src = DiskSource::open(&path, false).unwrap();
+            let mut doc = Document::open_device(Box::new(src), path.clone(), "vhd".into());
+            doc.overwrite_range(0x900, b"UNDOSAV");
+            doc.save_device().unwrap();
+            assert_eq!(&on_disk(0x900), b"UNDOSAV");
+            doc.undo();
+            assert_eq!(doc.buf.changed_runs(), vec![(0x900, 7)]);
+            doc.save_device().unwrap();
+            assert!(!doc.is_modified());
+            assert_eq!(on_disk(0x900), before);
+            doc.redo();
+            assert_eq!(doc.buf.changed_runs(), vec![(0x900, 7)]);
+            doc.save_device().unwrap();
+            assert_eq!(&on_disk(0x900), b"UNDOSAV");
+        }
+        println!("3. 저장 → 되돌리기 → 저장 OK");
+
         // 4. 복제: 디스크 → 이미지 → (한 바이트 바꿔서) 디스크
         let img = std::env::temp_dir().join(format!("rhex-vhd-clone-{}.img", std::process::id()));
         let ims = img.display().to_string();

@@ -170,6 +170,7 @@ impl App {
             open_rx: None,
             hwnd: crate::winplace::hwnd_of(cc),
         };
+        crate::filedlg::set_owner(app.hwnd);
         crate::winplace::restore(app.hwnd, app.cfg.window, app.cfg.window.is_some() && app.cfg.window_max);
         if !app.cfg.multi_instance {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -255,7 +256,7 @@ impl App {
     }
 
     fn open_dialog(&mut self) {
-        if let Some(files) = rfd::FileDialog::new().set_title(t!("열기", "Open")).pick_files() {
+        if let Some(files) = crate::filedlg::new().set_title(t!("열기", "Open")).pick_files() {
             for f in files {
                 self.open_path(f);
             }
@@ -284,7 +285,7 @@ impl App {
 
     fn save_as(&mut self, idx: usize) -> bool {
         let Some(d) = self.docs.get(idx) else { return false };
-        let mut dlg = rfd::FileDialog::new().set_title(t!("다른 이름으로 저장", "Save as")).set_file_name(&d.title);
+        let mut dlg = crate::filedlg::new().set_title(t!("다른 이름으로 저장", "Save as")).set_file_name(&d.title);
         if let Some(dir) = d.path.as_ref().and_then(|p| p.parent()) {
             dlg = dlg.set_directory(dir);
         }
@@ -436,7 +437,7 @@ impl App {
     fn save_selection(&mut self) {
         let Some(d) = self.docs.get_mut(self.active) else { return };
         let Some((s, e)) = d.selection() else { return };
-        if let Some(p) = rfd::FileDialog::new().set_title(t!("선택한 부분만 저장", "Save selection")).save_file() {
+        if let Some(p) = crate::filedlg::new().set_title(t!("선택한 부분만 저장", "Save selection")).save_file() {
             let r = crate::outfile::OutFile::create(&p).and_then(|mut f| {
                 d.write_range_to(&mut f, s, e)?;
                 f.commit()

@@ -730,7 +730,14 @@ impl PieceTable {
                 .pieces
                 .iter()
                 .zip(&self.starts)
-                .all(|(p, &s)| matches!(p.kind, Kind::Add | Kind::Ext(_) | Kind::Old(_)) || (p.kind == Kind::Orig && p.start == s))
+                .all(|(p, &s)| match p.kind {
+                    Kind::Add | Kind::Ext(_) => true,
+                    Kind::Orig => p.start == s,
+                    // Old bytes that still come from the source itself must not move either: they
+                    // would be read from the file while it is being written
+                    Kind::Old(g) => p.start == s || !self.old_reads_source(g),
+                    Kind::Undef => false,
+                })
     }
 
     /// `offset`부터 `out.len()`바이트 중 원본에서 읽을 수 없는 바이트(`??`로 표시).
@@ -743,7 +750,11 @@ impl PieceTable {
         let mut i = self.piece_at(offset);
         while i < self.pieces.len() && self.starts[i] < end {
             let (p, s) = (self.pieces[i], self.starts[i]);
-            if p.kind == Kind::Orig {
+            let old = match p.kind {
+                Kind::Old(g) if self.old_reads_source(g) => Some(g as usize),
+                _ => None,
+            };
+            if p.kind == Kind::Orig || old.is_some() {
                 let from = s.max(offset);
                 let to = (s + p.len).min(end);
                 let slice = &mut out[(from - offset) as usize..(to - offset) as usize];
@@ -753,6 +764,15 @@ impl PieceTable {
                 let src_len = self.source.len();
                 let gone_from = src_len.saturating_sub(src_at).min(slice.len() as u64) as usize;
                 slice[gone_from..].fill(true);
+                // Bytes kept from before a save are there whatever the source says
+                for o in old.map(|g| self.olds.get(g..).unwrap_or_default()).unwrap_or_default() {
+                    let OldData::Patches { runs, .. } = o else { continue };
+                    let src_end = src_at + slice.len() as u64;
+                    let first = runs.partition_point(|r| r.0 + r.1 <= src_at);
+                    for &(ro, rl, _) in runs[first..].iter().take_while(|r| r.0 < src_end) {
+                        slice[(ro.max(src_at) - src_at) as usize..((ro + rl).min(src_end) - src_at) as usize].fill(false);
+                    }
+                }
             }
             i += 1;
         }
@@ -855,13 +875,51 @@ impl PieceTable {
     /// 제자리 저장에 쓸, 원본이 아닌 바이트 구간들 (논리 오프셋, 길이). 내용은 `read`로 읽는다.
     pub fn changed_runs(&self) -> Vec<(u64, u64)> {
         let mut out: Vec<(u64, u64)> = Vec::new();
+        let mut push = |s: u64, len: u64| match out.last_mut() {
+            Some(l) if l.0 + l.1 == s => l.1 += len,
+            _ => out.push((s, len)),
+        };
+        let mut patched: std::collections::HashMap<u32, Vec<(u64, u64)>> = Default::default();
         for (p, &s) in self.pieces.iter().zip(&self.starts) {
-            // Old bytes (after undoing past a save) are not in the file any more either
-            if matches!(p.kind, Kind::Add | Kind::Ext(_) | Kind::Old(_)) {
-                match out.last_mut() {
-                    Some(l) if l.0 + l.1 == s => l.1 += p.len,
-                    _ => out.push((s, p.len)),
+            match p.kind {
+                Kind::Add | Kind::Ext(_) => push(s, p.len),
+                // After undoing past a save, only what those saves overwrote differs from the
+                // source. The rest is the source itself: on a disk or in process memory that is
+                // nearly everything, and must not be written (or even read) again.
+                Kind::Old(g) if p.start == s && self.old_reads_source(g) => {
+                    let runs = patched.entry(g).or_insert_with(|| self.patched_since(g));
+                    let end = s + p.len;
+                    let first = runs.partition_point(|r| r.1 <= s);
+                    for &(a, b) in runs[first..].iter().take_while(|r| r.0 < end) {
+                        push(a.max(s), b.min(end) - a.max(s));
+                    }
                 }
+                Kind::Old(_) => push(s, p.len),
+                Kind::Orig | Kind::Undef => {}
+            }
+        }
+        out
+    }
+
+    /// Whether old data `g` is, outside of the bytes kept at saves, read from the source itself.
+    fn old_reads_source(&self, g: u32) -> bool {
+        !self.olds.iter().skip(g as usize).any(|o| matches!(o, OldData::Whole(_)))
+    }
+
+    /// The ranges (start, end) overwritten by save `g` and the later ones, sorted and joined.
+    fn patched_since(&self, g: u32) -> Vec<(u64, u64)> {
+        let mut all: Vec<(u64, u64)> = Vec::new();
+        for o in self.olds.iter().skip(g as usize) {
+            if let OldData::Patches { runs, .. } = o {
+                all.extend(runs.iter().map(|r| (r.0, r.0 + r.1)));
+            }
+        }
+        all.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+        for (a, b) in all {
+            match out.last_mut() {
+                Some(l) if a <= l.1 => l.1 = l.1.max(b),
+                _ => out.push((a, b)),
             }
         }
         out
@@ -1140,6 +1198,46 @@ mod tests {
                 assert_eq!(t.is_modified(), saved != pos, "run {run} step {step}: modified flag; saved={saved} log={:?}", &log[log.len().saturating_sub(40)..]);
             }
         }
+    }
+
+    /// Undoing past a save and saving again writes only what the saves had changed, not the
+    /// whole source (process memory is 128 TB long).
+    #[test]
+    fn save_after_undo_past_save_writes_only_the_changes() {
+        let mut t = table(&[7u8; 1000]);
+        let save = |t: &mut PieceTable| {
+            assert!(t.is_in_place());
+            let runs = t.changed_runs();
+            let old = t.snapshot(&runs).unwrap();
+            t.commit_save(old, None);
+            runs
+        };
+        t.replace(100, 4, b"ABCD", 0, 0);
+        assert_eq!(save(&mut t), vec![(100, 4)]);
+        t.replace(102, 4, b"wxyz", 0, 0);
+        t.replace(500, 1, b"!", 0, 0);
+        assert_eq!(save(&mut t), vec![(102, 4), (500, 1)]);
+        t.undo();
+        assert_eq!(t.changed_runs(), vec![(102, 4), (500, 1)]);
+        t.undo();
+        t.undo();
+        assert_eq!(t.changed_runs(), vec![(100, 6), (500, 1)]);
+        assert_eq!(t.read_vec(98, 10).unwrap(), vec![7u8; 10]);
+    }
+
+    /// Old bytes that moved are read from the file being saved, so it must be rewritten.
+    #[test]
+    fn moved_old_bytes_are_not_saved_in_place() {
+        let mut t = table(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        t.replace(0, 0, &[9], 0, 0);
+        t.replace(8, 1, &[], 0, 0); // same length, everything moved by one
+        assert!(!t.is_in_place());
+        t.replace(0, 8, &[8, 7, 6, 5, 4, 3, 2, 1], 0, 0);
+        assert!(t.is_in_place());
+        let old = t.snapshot(&t.changed_runs()).unwrap();
+        t.commit_save(old, None);
+        t.undo();
+        assert!(!t.is_in_place());
     }
 
     fn table(s: &[u8]) -> PieceTable {

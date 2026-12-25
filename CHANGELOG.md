@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.2
+
+- Fixed: undoing past a save and saving again treated the whole document as changed. With process memory rhex stopped responding and filled the drive with a temporary file; a disk was rewritten in full. Now only the bytes that differ are written
+- Fixed: in rare cases such a save could write wrong bytes to a file larger than 1 MB (when bytes had been inserted and deleted before the save)
+- Fixed: after undoing past a save, bytes that cannot be read were shown as 00 instead of ??
+- Fixed: the columns of the memory section list were not lined up and long rows lost the start of their address
+- File dialogs now belong to the rhex window: they stay in front of it and open on the same monitor
+
 ## 1.1.1
 
 - Fixed: with two files side by side (compare or tiled), a click in a dialog lying over the other file switched to that file, so Find and Replace could work on the wrong one
