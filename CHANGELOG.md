@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.3
 
 - Fixed: when saving over an existing file, the question whether to replace it could stay invisible, so the save window seemed to hang (and used a full processor core)
 - The export window opens in the folder of the file being exported
