@@ -130,9 +130,11 @@ impl App {
         }
         let (fname, exts) = fmt.filter();
         let stem = d.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
-        let Some(path) = crate::filedlg::new().set_title(tf!("{} (으)로 내보내기", "Export as {}", fmt.label())).add_filter(fname, exts).set_file_name(format!("{stem}.{}", exts[0])).save_file() else {
-            return;
-        };
+        let mut dlg = crate::filedlg::new().set_title(tf!("{} (으)로 내보내기", "Export as {}", fmt.label())).add_filter(fname, exts).set_file_name(format!("{stem}.{}", exts[0]));
+        if let Some(dir) = d.path.as_ref().and_then(|p| p.parent()) {
+            dlg = dlg.set_directory(dir);
+        }
+        let Some(path) = dlg.save_file() else { return };
         self.export_to_path(fmt, path);
     }
 

@@ -6,8 +6,10 @@ use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowH
 use std::num::NonZeroIsize;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ValidateRect};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static OWNER: AtomicIsize = AtomicIsize::new(0);
@@ -32,6 +34,29 @@ impl HasDisplayHandle for Owner {
 /// Called once at start-up with the main window's handle (0 when unknown).
 pub fn set_owner(hwnd: isize) {
     OWNER.store(hwnd, Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe { SetWindowSubclass(hwnd as HWND, Some(main_window), 1, 0) };
+    }
+}
+
+/// Keeps the main window from repainting while a dialog blocks it. winit cannot paint then and
+/// answers every WM_PAINT by asking for another one, so the message queue never gets empty; but
+/// Windows shows a dialog's own question ("replace the existing file?") only when it is.
+unsafe extern "system" fn main_window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT if IsWindowEnabled(hwnd) == 0 => {
+                ValidateRect(hwnd, std::ptr::null());
+                return 0;
+            }
+            // The dialog is closing: paint what was left out
+            WM_ENABLE if wp != 0 => {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
 }
 
 /// A file dialog belonging to the main window. Use this instead of `rfd::FileDialog::new()`.

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: when saving over an existing file, the question whether to replace it could stay invisible, so the save window seemed to hang (and used a full processor core)
+- The export window opens in the folder of the file being exported
+
 ## 1.1.2
 
 - Fixed: undoing past a save and saving again treated the whole document as changed. With process memory rhex stopped responding and filled the drive with a temporary file; a disk was rewritten in full. Now only the bytes that differ are written
