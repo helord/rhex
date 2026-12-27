@@ -297,6 +297,35 @@ pub struct RowMap {
     folds: Vec<(u64, u64, u64, (u64, u64))>,
 }
 
+/// Keeps two views on the same offsets. `last` holds the top rows as they were left after the
+/// previous frame, so the view that moved since then is the one to follow; if both moved (a jump to
+/// a difference), `prefer_b` decides. Returns whether a view was moved and has to be drawn again.
+pub fn sync_scroll(a: &mut Document, b: &mut Document, last: &mut Option<(u64, u64)>, prefer_b: bool) -> bool {
+    let (moved_a, moved_b) = last.map_or((true, true), |(x, y)| (a.top_row != x, b.top_row != y));
+    let changed = match (moved_a, moved_b) {
+        (false, false) => false,
+        (true, true) if prefer_b => follow(b, a),
+        (true, _) => follow(a, b),
+        (false, true) => follow(b, a),
+    };
+    *last = Some((a.top_row, b.top_row));
+    changed
+}
+
+fn follow(lead: &Document, doc: &mut Document) -> bool {
+    if lead.rows.bpr == 0 || doc.rows.bpr == 0 {
+        return false; // not drawn yet
+    }
+    let map = RowMap::new(&lead.folds, lead.rows.bpr);
+    let row = match map.log(lead.top_row) {
+        VisRow::Data(r) => r,
+        VisRow::Fold(i) => map.rows(i).0,
+    };
+    let to = RowMap::new(&doc.folds, doc.rows.bpr).vis(row * lead.rows.bpr / doc.rows.bpr);
+    let to = to.min(doc.rows.total.saturating_sub(doc.rows.visible));
+    std::mem::replace(&mut doc.top_row, to) != to
+}
+
 pub enum VisRow {
     Data(u64),
     Fold(usize),
@@ -461,7 +490,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, view: &ViewSettings, pal: &Palette,
     let rows_visible = (((area.max.y - data_top) / rh).floor().max(1.0)) as u64;
     doc.prune_undefined_folds();
     let map = RowMap::new(&doc.folds, bpr as u64);
-    let total_rows = map.total(len / bpr as u64 + 1);
+    let total_rows = map.total(len.max(doc.scroll_len) / bpr as u64 + 1);
     doc.rows = RowGeom { top: data_top, rh, bpr: bpr as u64, visible: rows_visible, total: total_rows };
     let lay = Layout { left, cw, rh, roomy, bpr, group, off_digits, data_top, hex_x, text_x, rows_visible, total_rows, map };
 
@@ -918,6 +947,9 @@ fn paint(ui: &mut Ui, area: Rect, doc: &mut Document, view: &ViewSettings, table
             }
         };
         let row_off = row * bpr as u64;
+        if row_off > len {
+            break; // rows that only the other compared document has
+        }
         let got = doc.buf.read(row_off, &mut data).unwrap_or(0);
         doc.buf.modified_mask(row_off, &mut modified);
         doc.buf.undefined_mask(row_off, &mut undef);
@@ -1078,6 +1110,40 @@ mod tests {
             assert_eq!(Roomy::fitting(need + w as f32, content, cw, bpr, mode), Roomy::full(cw));
         }
         assert_eq!(Roomy::fitting(need - 1.0, content, cw, bpr, mode), Roomy::default());
+    }
+
+    #[test]
+    fn compared_views_scroll_together() {
+        let doc = |top: u64| {
+            let mut d = Document::new_untitled(1);
+            d.rows = RowGeom { bpr: 16, visible: 10, total: 101, ..Default::default() };
+            d.top_row = top;
+            d
+        };
+        let (mut a, mut b) = (doc(1), doc(0));
+        let mut last = None;
+        assert!(sync_scroll(&mut a, &mut b, &mut last, false));
+        assert_eq!((a.top_row, b.top_row), (1, 1));
+        assert!(!sync_scroll(&mut a, &mut b, &mut last, false));
+        // whichever moves takes the other along, whatever the preference; past the shorter one's end too
+        b.top_row = 7;
+        assert!(sync_scroll(&mut a, &mut b, &mut last, false));
+        assert_eq!(a.top_row, 7);
+        a.top_row = 91;
+        assert!(sync_scroll(&mut a, &mut b, &mut last, true));
+        assert_eq!(b.top_row, 91);
+        // a view with room for fewer rows down there stays put and does not pull the other back
+        b.rows.visible = 11;
+        b.top_row = 90;
+        last = Some((91, 90));
+        assert!(!sync_scroll(&mut a, &mut b, &mut last, true));
+        assert_eq!((a.top_row, b.top_row), (91, 90));
+        // folded rows and another row length: the offset counts
+        a.folds = vec![(0, 160)];
+        b.rows.bpr = 8;
+        a.top_row = 2; // row 11 of the data
+        sync_scroll(&mut a, &mut b, &mut last, false);
+        assert_eq!(b.top_row, 22);
     }
 
     #[test]

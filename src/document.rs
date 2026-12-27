@@ -31,6 +31,8 @@ pub struct Document {
     pub rows: crate::hexview::RowGeom,
     /// Horizontal scroll position of the hex view in pixels
     pub scroll_x: f32,
+    /// While compared: length of the longer document, so that both views have the same rows to scroll
+    pub scroll_len: u64,
     /// Imported document: undefined gaps are folded (and folds that are no longer undefined are dropped)
     pub fold_undefined: bool,
     /// Stable id for window state (indices shift when documents close)
@@ -75,6 +77,7 @@ impl Document {
             scroll_accum: 0.0,
             rows: Default::default(),
             scroll_x: 0.0,
+            scroll_len: 0,
             fold_undefined: false,
             uid: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

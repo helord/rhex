@@ -89,6 +89,8 @@ pub struct CompareUi {
     pub vertical: bool,
     /// 비교 중인 두 문서
     pub active: Option<(usize, usize)>,
+    /// Top rows of the two views after the last frame (they scroll together)
+    pub tops: Option<(u64, u64)>,
 }
 
 pub struct ReplacePrompt {
@@ -1244,18 +1246,29 @@ impl App {
         }
         let fidx = usize::from(self.active == b);
         let mut out = Vec::new();
+        let (len_a, len_b) = (self.docs[a].len(), self.docs[b].len());
         for (k, (rect, idx)) in [(r1, a), (r2, b)].into_iter().enumerate() {
             let title = self.docs[idx].title.clone();
             let header = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 18.0));
             let body = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.min.y + 20.0), rect.max);
             ui.painter().text(header.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, format!("{} {}", if k == fidx { "▶" } else { " " }, title), egui::FontId::proportional(13.0), ui.visuals().text_color());
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("cmp", k)));
+            self.docs[idx].scroll_len = len_a.max(len_b);
             let acts = hexview::show(&mut child, &mut self.docs[idx], &self.cfg.view, self.cfg.palette(), &self.table, focused && k == fidx, None);
+            self.docs[idx].scroll_len = 0;
             if k == fidx {
                 out = acts;
             }
         }
         ui.allocate_rect(full, egui::Sense::hover());
+        // Both views show the same offsets; after a jump of both the shorter one leads,
+        // so that a difference starting at its end comes into view where it starts
+        let prefer_b = if len_a == len_b { self.active == b } else { len_b < len_a };
+        if let Ok([da, db]) = self.docs.get_disjoint_mut([a, b]) {
+            if hexview::sync_scroll(da, db, &mut self.tools.compare.tops, prefer_b) {
+                ui.ctx().request_repaint();
+            }
+        }
         Some(out)
     }
 
@@ -1689,6 +1702,7 @@ impl App {
             let (a, b) = (self.tools.compare.a, self.tools.compare.b);
             self.tools.compare.open = false;
             self.tools.compare.active = Some((a, b));
+            self.tools.compare.tops = None;
             self.active = a;
             for i in [a, b] {
                 self.docs[i].set_caret(0, false);
