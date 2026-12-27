@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.5
 
 - Fixed: the two sides of a file comparison now scroll together and always show the same offsets
 
