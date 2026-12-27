@@ -424,7 +424,7 @@ pub fn field(text: &mut String) -> egui::TextEdit<'_> {
 /// Windows title bar in the app's theme. winit's own theme command did not always repaint the
 /// caption, so set the DWM attribute on rhex's top-level windows directly and redraw the frame.
 /// Cheap when nothing changed: call it every frame.
-pub fn sync_titlebar(dark: bool) {
+pub fn sync_titlebar(ctx: &egui::Context, dark: bool) {
     use std::sync::atomic::{AtomicU8, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -432,9 +432,20 @@ pub fn sync_titlebar(dark: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     static LAST: AtomicU8 = AtomicU8::new(2);
     // winit may set its own theme while the window is first shown, so apply again a few times early on
-    static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
-    let early = frame < 240 && frame % 30 == 0;
+    const TIMES: u32 = 8;
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+    static EARLY: std::sync::Mutex<(u32, Option<std::time::Instant>)> = std::sync::Mutex::new((0, None));
+    let early = {
+        let mut e = EARLY.lock().unwrap_or_else(|p| p.into_inner());
+        let due = e.0 < TIMES && e.1.is_none_or(|t| t.elapsed() >= PAUSE);
+        if due {
+            *e = (e.0 + 1, Some(std::time::Instant::now()));
+        }
+        if e.0 < TIMES {
+            ctx.request_repaint_after(PAUSE);
+        }
+        due
+    };
     let want = dark as u8;
     if LAST.load(Ordering::Relaxed) == want && !early {
         return;
@@ -469,7 +480,8 @@ pub fn sync_titlebar(dark: bool) {
     unsafe {
         EnumThreadWindows(GetCurrentThreadId(), Some(count), &mut found as *mut u32 as LPARAM);
         if found == 0 {
-            return; // window not shown yet: try again next frame
+            ctx.request_repaint_after(PAUSE);
+            return; // window not shown yet: try again
         }
         EnumThreadWindows(GetCurrentThreadId(), Some(each), want as LPARAM);
     }

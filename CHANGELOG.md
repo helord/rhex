@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: rhex kept redrawing its window all the time and used about a quarter of a processor core while idle. Now it draws only when something changes
+
 ## 1.1.3
 
 - Fixed: when saving over an existing file, the question whether to replace it could stay invisible, so the save window seemed to hang (and used a full processor core)

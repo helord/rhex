@@ -111,6 +111,8 @@ pub struct App {
     /// A document whose file another program changed or removed: (uid, what happened, it had edits, it shrank)
     disk_prompt: Option<(u64, crate::document::DiskChange, bool, bool)>,
     last_disk_check: std::time::Instant,
+    /// The title last given to the window
+    window_title: String,
     about: bool,
     message: Option<String>,
     /// Filtered-text notice to show: Some(true) = clipboard copy, Some(false) = selection used as text
@@ -162,6 +164,7 @@ impl App {
             shot: shots::Shot::from_env(),
             disk_prompt: None,
             last_disk_check: std::time::Instant::now(),
+            window_title: String::new(),
             about: false,
             message: None,
             status: String::new(),
@@ -1659,7 +1662,12 @@ impl eframe::App for App {
             Some(d) => format!("rhex - [{}{}]", d.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| d.title.clone()), if d.is_modified() { " *" } else { "" }),
             None => "rhex".to_string(),
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        // Only when it changed: every viewport command also asks for another frame, so sending
+        // the title each time kept rhex drawing without a pause
+        if self.window_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
 
         if self.table_enc != self.cfg.view.encoding {
             self.table = CharTable::new(self.cfg.view.encoding);
@@ -1669,7 +1677,9 @@ impl eframe::App for App {
         // 다른 프로그램이 바꾼 파일 찾기 (2초마다)
         if self.last_disk_check.elapsed() >= std::time::Duration::from_secs(2) {
             self.last_disk_check = std::time::Instant::now();
-            self.check_disk(None);
+            if self.check_disk(None) {
+                ctx.request_repaint();
+            }
         }
         self.disk_prompt_ui(&ctx);
 
@@ -1684,7 +1694,7 @@ impl eframe::App for App {
         }
 
         crate::theme::set_screen(ctx.content_rect());
-        crate::theme::sync_titlebar(self.cfg.dark);
+        crate::theme::sync_titlebar(&ctx, self.cfg.dark);
         let modal_open = self.pending.is_some() || self.message.is_some() || self.filter_note.is_some();
         if !modal_open && self.tools.prompt.is_none() && !self.tools.opts.is_open() {
             self.tool_window_keys(&ctx);
@@ -1735,7 +1745,7 @@ impl eframe::App for App {
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| self.status_bar(ui));
         });
-        self.refresh_structure();
+        self.refresh_structure(&ctx);
         // 헥스 화면이 필요한 폭을 먼저 잡고 나머지를 패널이 나눠 쓴다
         let full_w = ui.available_width();
         // 나란히 놓인 두 화면(비교, 창 두 개)은 둘 다 텍스트 열까지 보여야 한다

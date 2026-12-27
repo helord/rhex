@@ -247,7 +247,7 @@ impl App {
 
     /// Rebuilds the tree when the document, the chosen format or the language changed. Runs while the
     /// Structure panel is open, and for the colours and notes in the hex view when they are on.
-    pub(super) fn refresh_structure(&mut self) {
+    pub(super) fn refresh_structure(&mut self, ctx: &egui::Context) {
         let Some(d) = self.docs.get_mut(self.active) else { return };
         let s = &mut self.tools.structure;
         // 디스크와 메모리는 사용자가 패널을 직접 열었을 때만 읽는다
@@ -255,19 +255,22 @@ impl App {
         if !(self.cfg.show_structure || self.cfg.structure_marks) || device && !s.forced {
             return;
         }
+        const SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
         if s.edit.is_none() {
             // 분석이 오래 걸리는 파일은 입력이 멈춘 뒤에 다시 읽는다
             if let Some(c) = s.cache.as_ref().filter(|c| c.uid == d.uid && c.version != d.buf.version() && c.took.as_millis() > 15) {
                 let v = d.buf.version();
                 match s.waiting {
                     Some((w, t)) if w == v => {
-                        if t.elapsed().as_millis() < 400 {
+                        if let Some(left) = SETTLE.checked_sub(t.elapsed()).filter(|d| !d.is_zero()) {
+                            ctx.request_repaint_after(left);
                             return;
                         }
                     }
                     _ => {
                         let _ = c;
                         s.waiting = Some((v, std::time::Instant::now()));
+                        ctx.request_repaint_after(SETTLE);
                         return;
                     }
                 }

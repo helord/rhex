@@ -644,8 +644,9 @@ impl App {
             self.finish_job(job);
         } else {
             self.tools.job = Some(job);
-            ctx.request_repaint();
         }
+        // More to do, or the result to lay out
+        ctx.request_repaint();
     }
 
     /// 두 문서를 한 덩어리 비교한다. 차이를 찾았거나 끝나면 true.
