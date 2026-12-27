@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.1.4
 
-- Fixed: rhex kept redrawing its window all the time and used about a quarter of a processor core while idle. Now it draws only when something changes
+- Bug fixes
 
 ## 1.1.3
 
